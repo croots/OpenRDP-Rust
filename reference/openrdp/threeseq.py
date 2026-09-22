@@ -30,16 +30,20 @@ class ThreeSeq:
         """
 
         # Set paths to 3Seq executables
-        bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bin')
-        bin_path = os.path.join(bin_dir, '3Seq', self.binaries[sys.platform])
+        bin_path = os.environ.get('OPENRDP_3SEQ_BIN')
+        if not bin_path:
+            bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bin')
+            bin_path = os.path.join(bin_dir, '3Seq', self.binaries[sys.platform])
         if not os.path.isfile(bin_path):
             logging.error("No 3Seq executable file exists.")
+
+        ptable = os.environ.get('OPENRDP_3SEQ_TABLE', 'myPvalueTable')
 
         with NamedTemporaryFile(delete=False) as tempf:
             cmd = [
                 bin_path,
                 "-full", self.in_path,  # process entire sequences
-                "-ptable myPvalueTable",  # included with 3Seq
+                "-ptable", ptable,  # included with 3Seq
                 "-d",  # distinct sequences only
                 "-id", tempf.name  # write outputs to temporary file
             ]

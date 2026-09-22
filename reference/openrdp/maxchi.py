@@ -206,7 +206,7 @@ class MaxChi:
                 candidates = []
 
                 # expand left and right at the same time
-                if left > 0 and right < len(seq1):
+                if left > 0 and right < len(seq1)-1:
                     el = left - 1
                     er = right + 1
 
@@ -252,14 +252,17 @@ class MaxChi:
 
                 # Apply the move 
                 if best_move == 'expand':
-                    left -= 1
-                    right += 1
+                    left = el
+                    right = er
                 elif best_move == 'contract_left':
-                    left += 1
+                    left = cl
                 elif best_move == 'contract_right':
-                    right -= 1
+                    right = cr
 
             # 3, determine if left or right side of the new window is the best
+            # clamp to valid index range (fixes off-by-one IndexError, issue #122)
+            left = max(left, 0)
+            right = min(right, len(chi2_values[best[0]]) - 1)
             left_peak = chi2_values[best[0]][left]
             right_peak = chi2_values[best[0]][right]
             midpoint = left - (left - right)//2

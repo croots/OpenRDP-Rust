@@ -1,0 +1,387 @@
+//! The Bootscan (RECSCAN) detection method.
+
+use std::collections::BTreeMap;
+
+use half::f16;
+
+use crate::common::{jc_distance, Event, PyVal, Seq, Triplet, TripletIdxs};
+use crate::config::{get_float, get_int};
+use crate::rng::NumpyRng;
+
+/// Distance matrices for every scan window: `[window][replicate][distance]`.
+pub type BootscanMatrices = Vec<Vec<Vec<f16>>>;
+
+pub struct Bootscan {
+    pub win_size: usize,
+    pub step_size: usize,
+    pub num_replicates: usize,
+    pub random_seed: u32,
+    pub cutoff: f64,
+    pub max_pvalue: f64,
+    pub use_distances: bool,
+    pub align: Vec<Seq>,
+    pub ref_align: Option<Vec<Seq>>,
+}
+
+impl Bootscan {
+    pub fn from_settings(
+        settings: &BTreeMap<String, String>,
+        align: Vec<Seq>,
+        ref_align: Option<Vec<Seq>>,
+    ) -> Self {
+        let n_cols = align.first().map(|s| s.len()).unwrap_or(0);
+        let mut win_size = get_int(settings, "win_size", 200).unsigned_abs() as usize;
+        let mut step_size = get_int(settings, "step_size", 20).unsigned_abs() as usize;
+        let mut num_replicates = get_int(settings, "num_replicates", 100).unsigned_abs() as usize;
+        let mut random_seed = get_int(settings, "random_seed", 3);
+        let max_pvalue = get_float(settings, "max_pvalue", 0.05).abs();
+        let mut cutoff = get_float(settings, "cutoff_percentage", 0.7);
+        let use_distances = settings
+            .get("scan")
+            .map(|s| s == "distances")
+            .unwrap_or(true);
+
+        if win_size > n_cols {
+            win_size = 200;
+        }
+        if step_size >= win_size {
+            step_size = 20;
+        }
+        if num_replicates == 0 {
+            num_replicates = 100;
+        }
+        if random_seed < 0 {
+            random_seed = 3;
+        }
+        if cutoff <= 0.0 || cutoff > 1.0 {
+            cutoff = 0.7;
+        }
+
+        Bootscan {
+            win_size,
+            step_size,
+            num_replicates,
+            random_seed: random_seed as u32,
+            cutoff,
+            max_pvalue,
+            use_distances,
+            align,
+            ref_align,
+        }
+    }
+
+    /// Number of pairwise distances stored per replicate.
+    fn distance_count(&self) -> usize {
+        match &self.ref_align {
+            Some(r) => self.align.len() * r.len(),
+            None => self.align.len() * self.align.len().saturating_sub(1) / 2,
+        }
+    }
+
+    /// Scan a single window, returning `num_replicates` distance vectors.
+    pub fn scan(&self, i: usize) -> Vec<Vec<f16>> {
+        let n = self.align.len();
+        let width = self.win_size.min(self.align[0].len().saturating_sub(i));
+        let mut rng = NumpyRng::new(self.random_seed);
+        let mut out = Vec::with_capacity(self.num_replicates);
+
+        for _ in 0..self.num_replicates {
+            let idx: Vec<usize> = (0..width)
+                .map(|_| rng.randint(width as u32) as usize)
+                .collect();
+
+            let rep: Vec<Vec<u8>> = self
+                .align
+                .iter()
+                .map(|s| idx.iter().map(|&c| s[i + c]).collect())
+                .collect();
+
+            let mut dists = Vec::with_capacity(self.distance_count());
+            if let Some(rref) = &self.ref_align {
+                let ref_rep: Vec<Vec<u8>> = rref
+                    .iter()
+                    .map(|s| idx.iter().map(|&c| s[i + c]).collect())
+                    .collect();
+                for q in &rep {
+                    for r in &ref_rep {
+                        dists.push(f16::from_f64(jc_distance(q, r)));
+                    }
+                }
+            } else {
+                for a in 0..n {
+                    for b in (a + 1)..n {
+                        dists.push(f16::from_f64(jc_distance(&rep[a], &rep[b])));
+                    }
+                }
+            }
+            out.push(dists);
+        }
+        out
+    }
+
+    /// Build all distance matrices needed by `execute`.
+    pub fn scanning_phase(&self) -> BootscanMatrices {
+        let align_len = self.align[0].len();
+        let nwin = align_len / self.step_size;
+        (0..nwin).map(|w| self.scan(w * self.step_size)).collect()
+    }
+
+    fn argmin(vals: &[f64]) -> usize {
+        let mut best = 0usize;
+        for (i, v) in vals.iter().enumerate() {
+            if *v < vals[best] {
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// Execute Bootscan for a single triplet.
+    pub fn execute(&self, idxs: TripletIdxs, trp: &Triplet, mats: &BootscanMatrices) -> Vec<Event> {
+        let mut raw = Vec::new();
+        let n = self.align.len();
+        let nwin = mats.len();
+        let is_ref = self.ref_align.is_some();
+
+        let mut ab_support = vec![0.0f64; nwin];
+        let mut bc_support = vec![0.0f64; nwin];
+        let mut ac_support = vec![0.0f64; nwin];
+
+        for (w, matrix) in mats.iter().enumerate() {
+            let mut supports = Vec::with_capacity(self.num_replicates);
+            for rep in matrix.iter() {
+                let dist: Vec<f64> = rep.iter().map(|v| v.to_f64()).collect();
+                if let TripletIdxs::Ref { query, ref1, ref2 } = idxs {
+                    let nr = self.ref_align.as_ref().unwrap().len();
+                    let ab = dist[query * nr + ref1];
+                    let ac = dist[query * nr + ref2];
+                    supports.push(Self::argmin(&[ab, ac]) as f64);
+                } else {
+                    let (i0, i1, i2) = match idxs {
+                        TripletIdxs::Single(a, b, c) => (a, b, c),
+                        _ => unreachable!(),
+                    };
+                    let ab = dist[i0 * (n - 1) - i0 * (i0.wrapping_sub(1)) / 2 + i1 - i0 - 1];
+                    let bc = dist[i1 * (n - 1) - i1 * (i1.wrapping_sub(1)) / 2 + i2 - i1 - 1];
+                    let ac = dist[i0 * (n - 1) - i0 * (i0.wrapping_sub(1)) / 2 + i2 - i0 - 1];
+                    supports.push(Self::argmin(&[ab, bc, ac]) as f64);
+                }
+            }
+            let denom = self.num_replicates as f64;
+            ab_support[w] = supports.iter().filter(|&&s| s == 0.0).count() as f64 / denom;
+            if is_ref {
+                ac_support[w] = supports.iter().filter(|&&s| s == 1.0).count() as f64 / denom;
+            } else {
+                bc_support[w] = supports.iter().filter(|&&s| s == 1.0).count() as f64 / denom;
+                ac_support[w] = supports.iter().filter(|&&s| s == 2.0).count() as f64 / denom;
+            }
+        }
+
+        let supports: Vec<Vec<f64>> = if is_ref {
+            vec![ab_support, ac_support]
+        } else {
+            vec![ab_support, bc_support, ac_support]
+        };
+        let n_support_rows = supports.len();
+
+        let supports_max: Vec<usize> = (0..nwin)
+            .map(|w| {
+                let mut best = 0usize;
+                for r in 1..n_support_rows {
+                    if supports[r][w] > supports[best][w] {
+                        best = r;
+                    }
+                }
+                best
+            })
+            .collect();
+        let supports_thresh: Vec<Vec<bool>> = supports
+            .iter()
+            .map(|row| row.iter().map(|v| *v > self.cutoff).collect())
+            .collect();
+
+        // Transition window locations.
+        let mut transitions: Vec<usize> = Vec::new();
+        if nwin > self.step_size {
+            for w in 1..(nwin - self.step_size) {
+                if (0..n_support_rows).any(|r| supports_thresh[r][w]) {
+                    // np.argmax on a boolean array returns the first True.
+                    let max1 = (0..n_support_rows)
+                        .find(|&r| supports_thresh[r][w])
+                        .unwrap();
+                    if !supports_thresh[max1][w + 1] {
+                        for j in 1..self.step_size {
+                            if w + j >= nwin {
+                                break;
+                            }
+                            let max2 = supports_max[w + j];
+                            if max2 != max1 && supports_thresh[max2][w + j] {
+                                transitions.push(w);
+                                transitions.push(w + j);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut locations = vec![0usize];
+        locations.extend(transitions);
+        locations.push(nwin.saturating_sub(1));
+
+        let groupings: Vec<(usize, usize)> = if is_ref {
+            vec![(0, 2), (0, 1)]
+        } else {
+            vec![(0, 2), (0, 1), (1, 2)]
+        };
+        let trps = [0usize, 1, 2];
+        let mut possible_regions: Vec<(usize, (usize, usize))> = Vec::new();
+        for (rec_pot, grouping) in groupings.iter().enumerate() {
+            for pair in locations.windows(2) {
+                let (begin, end) = (pair[0], pair[1]);
+                if begin >= nwin {
+                    continue;
+                }
+                let p = supports_max[begin];
+                if (begin..=end).all(|w| supports_thresh[p][w])
+                    && (p == grouping.0 || p == grouping.1)
+                {
+                    possible_regions.push((
+                        rec_pot,
+                        (
+                            begin * self.step_size + self.win_size / 2,
+                            end * self.step_size + self.win_size / 2,
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let l = self.align[0].len();
+        for (recomb_candidate, event) in possible_regions {
+            let n_len = event.1.saturating_sub(event.0);
+            if n_len == 0 {
+                continue;
+            }
+            let start = event.0.min(l);
+            let end = event.1.min(l);
+            if start >= end {
+                continue;
+            }
+
+            let others: Vec<usize> = trps
+                .iter()
+                .copied()
+                .filter(|&t| t != recomb_candidate)
+                .collect();
+
+            let recom = &trp.sequences[recomb_candidate];
+            let m = (start..end)
+                .filter(|&k| others.iter().any(|&o| trp.sequences[o][k] == recom[k]))
+                .count();
+
+            let p = (0..l)
+                .filter(|&k| others.iter().any(|&o| trp.sequences[o][k] == recom[k]))
+                .count() as f64
+                / l as f64;
+
+            let mut val = 0.0f64;
+            let log_n_fact: f64 = crate::stats::numpy_sum(
+                &(1..=n_len).map(|x| (x as f64).ln()).collect::<Vec<f64>>(),
+            );
+            for i in m..n_len {
+                let log_i_fact: f64 = crate::stats::numpy_sum(
+                    &(1..=i).map(|x| (x as f64).ln()).collect::<Vec<f64>>(),
+                );
+                let log_ni_fact: f64 = crate::stats::numpy_sum(
+                    &(1..=(n_len - i))
+                        .map(|x| (x as f64).ln())
+                        .collect::<Vec<f64>>(),
+                );
+                if log_i_fact + log_ni_fact != 0.0 {
+                    val += (log_n_fact - (log_i_fact + log_ni_fact)
+                        + p.powf(n_len as f64).ln()
+                        + (1.0 - p).powf((n_len - i) as f64).ln())
+                    .exp();
+                }
+            }
+
+            if val != 0.0 {
+                let rec_name = trp.names[recomb_candidate].clone();
+                let parents: Vec<String> = others.iter().map(|&o| trp.names[o].clone()).collect();
+                raw.push(Event {
+                    recombinant: rec_name,
+                    parents,
+                    start: PyVal::Int(event.0 as i64),
+                    end: PyVal::Int(event.1 as i64),
+                    pvalue: PyVal::Float(val),
+                });
+            }
+        }
+
+        raw
+    }
+
+    /// Merge overlapping breakpoint locations (Bootscan's own algorithm).
+    pub fn merge_breakpoints(&self, raw_results: Vec<Event>) -> Vec<Event> {
+        let mut raw = raw_results;
+        raw.sort();
+
+        let mut keys: Vec<(String, Vec<String>)> = Vec::new();
+        let mut groups: Vec<Vec<(PyVal, PyVal, PyVal)>> = Vec::new();
+        for e in &raw {
+            let mut parents = e.parents.clone();
+            parents.sort();
+            let key = (e.recombinant.clone(), parents);
+            let idx = match keys.iter().position(|k| *k == key) {
+                Some(i) => i,
+                None => {
+                    keys.push(key);
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                }
+            };
+            groups[idx].push((e.start.clone(), e.end.clone(), e.pvalue.clone()));
+        }
+
+        let mut results = Vec::new();
+        for (ki, group) in groups.iter().enumerate() {
+            let mut regions = group.clone();
+            regions.sort_by(|a, b| b.cmp(a)); // sorted(reverse=True), stable
+            let mut merged_regions: Vec<(PyVal, PyVal, PyVal)> = Vec::new();
+
+            while !regions.is_empty() {
+                let region = regions.pop().unwrap();
+                let mut merged = region;
+                if regions.is_empty() {
+                    merged_regions.push(merged);
+                    break;
+                }
+                let mut next_region = regions.pop().unwrap();
+                while merged.1 >= next_region.0 {
+                    merged.1 = merged.1.clone().max(next_region.1.clone());
+                    if regions.is_empty() {
+                        break;
+                    }
+                    next_region = regions.pop().unwrap();
+                }
+                merged_regions.push(merged);
+                regions.push(next_region);
+            }
+
+            for region in merged_regions {
+                if region.2.as_f64() < self.max_pvalue {
+                    results.push(Event {
+                        recombinant: keys[ki].0.clone(),
+                        parents: keys[ki].1.clone(),
+                        start: region.0,
+                        end: region.1,
+                        pvalue: region.2,
+                    });
+                }
+            }
+        }
+        results
+    }
+}

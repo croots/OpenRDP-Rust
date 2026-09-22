@@ -1,0 +1,36 @@
+[package]
+name = "openrdp"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "A Rust reimplementation of RDP recombination detection"
+repository = "https://github.com/PoonLab/OpenRDP"
+rust-version = "1.77"
+
+[lib]
+name = "openrdp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openrdp"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.5.61", features = ["derive"] }
+half = "2.4.1"
+libm = "0.2.16"
+rayon = "1.10.0"
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+
+[dev-dependencies]
+approx = "0.5.1"
+
+[[bench]]
+name = "core"
+harness = false

@@ -249,7 +249,7 @@ class Chimaera:
                     half_win_size = (right - left) //2
 
                     # expand left and right at the same time
-                    if left > 0 and right < len(chi2_values):
+                    if left > 0 and right < len(chi2_values)-1:
                         el = left - 1
                         er = right + 1
                         reg_left, reg_right = comp_seq[el:k], comp_seq[k:er]
@@ -290,13 +290,16 @@ class Chimaera:
 
                         # Apply the move
                         if best_move == 'expand':
-                            left -= 1
-                            right += 1
+                            left = el
+                            right = er
                         elif best_move == 'contract_left':
-                            left += 1
+                            left = cl
                         elif best_move == 'contract_right':
-                            right -= 1
+                            right = cr
 
+                # clamp to valid index range (fixes off-by-one IndexError, issue #122)
+                left = max(left, 0)
+                right = min(right, len(chi2_values) - 1)
                 left_peak = chi2_values[left]
                 right_peak = chi2_values[right]
                 midpoint = left - (left - right)//2

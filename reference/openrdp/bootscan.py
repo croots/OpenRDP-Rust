@@ -1,4 +1,5 @@
 import copy
+import math
 import random
 import os
 import h5py
@@ -278,7 +279,7 @@ class Bootscan:
                     log_i_fact = np.sum(np.log(np.arange(1, i + 1)))
                     log_ni_fact = np.sum(np.log(np.arange(1, n - i + 1)))
                     if (log_i_fact + log_ni_fact) != 0:
-                        val += np.math.exp(
+                        val += math.exp(
                             (log_n_fact - (log_i_fact + log_ni_fact)) + np.log(p ** n) + np.log((1 - p) ** (n - i)))
 
                 # Get potential recombinant and the parents

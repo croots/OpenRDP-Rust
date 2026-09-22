@@ -1,5 +1,20 @@
-dist/
+# Rust
+/target/
+**/*.rs.bk
+
+# Nix
+result
+result-*
+
+# Python (reference implementation)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+reference/**/*.frags
+reference/**/*.sum
+reference/geneconv.cfg
+
+# Editor
 .idea/
-build/
-openrdp/
-*egg-info/
+.vscode/

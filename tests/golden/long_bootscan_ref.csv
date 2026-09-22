@@ -1,0 +1,6 @@
+Method,Start,End,Recombinant,Parent1,Parent2,Pvalue
+Bootscan,730,765,Test3,X,Z,1.7349144672495443e-06
+Bootscan,740,765,Test4,X,Z,9.437118236855531e-05
+Bootscan,730,765,X,Test3,Z,9.367208339129421e-07
+Bootscan,675,720,X,Test4,Z,1.5115935397493938e-08
+Bootscan,740,765,X,Test4,Z,5.2804433825752846e-05

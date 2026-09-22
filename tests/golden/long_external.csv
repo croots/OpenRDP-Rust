@@ -1,0 +1,9 @@
+Method,Start,End,Recombinant,Parent1,Parent2,Pvalue
+Geneconv,1,204,Test2,Test3,-,0.00002
+Geneconv,151,195,Test1,Test3,-,0.00210
+Geneconv,203,507,Test1,Test2,-,0.00829
+Geneconv,539,759,Test1,Test2,-,0.15378
+Geneconv,151,193,Test4,-,-,0.02202
+Geneconv,56,170,Test1,-,-,0.02728
+Threeseq,181,787,Test2,Test3,Test4,5.294757e-06
+Threeseq,202,787,Test3,Test1,Test2,5.982096e-10

@@ -108,12 +108,17 @@ class GeneConv:
             cfg_path = format(os.path.realpath("geneconv.cfg"))
 
         # Path to GENECONV executables
-        bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bin')
-        if sys.platform.startswith("win"):
+        bin_path = os.environ.get('OPENRDP_GENECONV_BIN')
+        if bin_path:
+            pass
+        elif sys.platform.startswith("win"):
+            bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bin')
             bin_path = os.path.join(bin_dir, 'GENECONV', 'windows_geneconv.exe')
         elif sys.platform == 'darwin':
+            bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bin')
             bin_path = os.path.join(bin_dir, 'GENECONV', 'geneconv.macOS')
         else:
+            bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bin')
             bin_path = os.path.join(bin_dir, 'GENECONV', 'geneconv.Unix')
 
         if not os.path.isfile(bin_path):

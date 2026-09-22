@@ -1,0 +1,12 @@
+Method,Start,End,Recombinant,Parent1,Parent2,Pvalue
+Geneconv,8972,9114,B,07_BC,-,0.00000
+Geneconv,4416,5139,C,07_BC,-,0.00117
+Geneconv,5927,5957,B,07_BC,-,0.00904
+Geneconv,8219,8322,C,07_BC,-,0.03100
+Geneconv,8972,9118,C,-,-,0.00000
+Geneconv,2193,2365,C,-,-,0.00017
+Geneconv,4416,5139,B,-,-,0.00758
+Geneconv,5700,5771,C,-,-,0.01917
+Geneconv,1,1229,B,-,-,0.02098
+Geneconv,5927,5957,C,-,-,0.06170
+Threeseq,1989,2644,C,07_BC,B,1.270678e-11

@@ -1,0 +1,4 @@
+Method,Start,End,Recombinant,Parent1,Parent2,Pvalue
+Rdp,6,15,Test1 ,Test2,Test3,0.04173127820248898
+Rdp,6,504,Test1 ,Test3,Test4,9.289462019022438e-63
+Rdp,36,481,Test2,Test3,Test4,2.0810851150451177e-49
