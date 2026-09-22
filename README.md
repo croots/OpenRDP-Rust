@@ -14,6 +14,8 @@ The original Python implementation is preserved under [`reference/`](reference/)
 and is used to generate golden outputs for parity testing and as the baseline
 for the benchmark. This repository root is now a Rust crate.
 
+NOTE: This is an LLM driven implementation. Efforts were made to ensure this a very close parity to OpenRDP by using the original OpenRDP outputs to test OpenRDP-Rust outputs, but I lack a deep understanding of the underlying algorithms to do an in depth audit. Contributions welcome, but understand that this software comes with no warranty.
+
 ## Methods
 
 | Method    | Implementation | Notes |
@@ -153,3 +155,5 @@ for method-specific notes.
 GPL-3.0-or-later (see [LICENSE](LICENSE)). GENECONV and 3Seq are bundled under
 their own licenses (`reference/openrdp/bin/*/LICENSE.md`); both restrict
 commercial use.
+
+It is here that I should acknowledge that professor Simon Frost performed a similar conversion of this tool to Rust 2 months prior to this one. In his implementation, he implemented a 'clean room' rewrite of the tools we are bundling instead. This implementation can be found [here](https://github.com/sdwfrost/OpenRDP/commit/43bbffa3fa859c20f3c48b97540d9d73e49d2222). I chose not to take this approach as I do not believe there is such a thing as a clean room implementation with LLM written code. I entertained shipping the source code of GENECONV and 3Seq and using an FFI to call them directly, but (LLM-driven) analysis suggests the speed up would be marginal anyways.
