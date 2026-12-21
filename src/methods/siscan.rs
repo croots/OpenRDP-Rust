@@ -14,6 +14,105 @@ pub type ZSeries = Vec<Z4>;
 /// An interval: (start, end, signal, pattern/sum identifier).
 pub type Interval = (usize, usize, usize, (bool, usize));
 
+/// How the null distribution of pattern counts is obtained.
+///
+/// SiScan asks whether a window's pattern counts are unusual compared with
+/// what you'd get by randomly reassigning each column's four bases to the
+/// four sequences ("vertical randomisation").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NullModel {
+    /// Compute the null mean and variance exactly. A column's outcome under
+    /// random reassignment depends only on its own pattern (e.g. "one pair
+    /// plus two singletons" lands on each of the 6 pair patterns with
+    /// probability 1/6), and columns are independent, so the mean and variance
+    /// are sums over columns. Deterministic and far faster than sampling.
+    #[default]
+    Exact,
+    /// Estimate the null from `scan_perm_num` random permutations, replaying
+    /// numpy's MT19937 stream so results match the Python reference bit for
+    /// bit.
+    Permutation,
+}
+
+/// The 24 permutations of four rows.
+const PERMS4: [[usize; 4]; 24] = {
+    let mut out = [[0usize; 4]; 24];
+    let mut n = 0;
+    let mut a = 0;
+    while a < 4 {
+        let mut b = 0;
+        while b < 4 {
+            let mut c = 0;
+            while c < 4 {
+                if a != b && a != c && b != c {
+                    out[n] = [a, b, c, 6 - a - b - c];
+                    n += 1;
+                }
+                c += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    out
+};
+
+/// Exact null distribution, indexed by a column's observed pattern.
+///
+/// `pat[p][k]` is how many of the 24 row permutations of a column with
+/// pattern `p` produce pattern `k`; `sum[p][j]` is the same for the nine
+/// summed categories. Probabilities are these counts divided by 24.
+struct NullTable {
+    pat: [[u32; 15]; 15],
+    sum: [[u32; 9]; 15],
+}
+
+fn null_table() -> &'static NullTable {
+    static TABLE: std::sync::OnceLock<NullTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut pat = [[0u32; 15]; 15];
+        let mut seen = [false; 15];
+        // One representative column per pattern: enumerate all 4^4 columns.
+        for code in 0..256u32 {
+            let col = [
+                (code & 3) as u8,
+                ((code >> 2) & 3) as u8,
+                ((code >> 4) & 3) as u8,
+                ((code >> 6) & 3) as u8,
+            ];
+            let p = Siscan::pattern_index(col[0], col[1], col[2], col[3]);
+            if seen[p] {
+                continue;
+            }
+            seen[p] = true;
+            for perm in PERMS4 {
+                let k =
+                    Siscan::pattern_index(col[perm[0]], col[perm[1]], col[perm[2]], col[perm[3]]);
+                pat[p][k] += 1;
+            }
+        }
+        debug_assert!(seen.iter().all(|&s| s));
+        let mut sum = [[0u32; 9]; 15];
+        for p in 0..15 {
+            let counts: [usize; 15] = pat[p].map(|v| v as usize);
+            // The 15 patterns are mutually exclusive, so a summed category's
+            // count is still "out of 24".
+            sum[p] = Siscan::sum_pattern_counts(&counts).map(|v| v as u32);
+        }
+        NullTable { pat, sum }
+    })
+}
+
+/// z-score from an exact null: `(24*obs - M) / sqrt(V)` where `M/24` is the
+/// mean and `V/576` the variance. Zero when the null has no variance, matching
+/// how the permutation path skips zero-variance categories.
+fn exact_z(obs: usize, m: u64, v: u64) -> f64 {
+    if v == 0 {
+        return 0.0;
+    }
+    (24.0 * obs as f64 - m as f64) / (v as f64).sqrt()
+}
+
 pub struct Siscan {
     pub align: Vec<Seq>,
     pub win_size: usize,
@@ -22,6 +121,7 @@ pub struct Siscan {
     pub pvalue_perm_num: usize,
     pub scan_perm_num: usize,
     pub max_pvalues: f64,
+    pub null_model: NullModel,
 }
 
 impl Siscan {
@@ -43,7 +143,14 @@ impl Siscan {
             pvalue_perm_num,
             scan_perm_num,
             max_pvalues,
+            null_model: NullModel::default(),
         }
+    }
+
+    /// Select how the null distribution is computed.
+    pub fn with_null_model(mut self, null_model: NullModel) -> Self {
+        self.null_model = null_model;
+        self
     }
 
     pub fn from_settings(settings: &BTreeMap<String, String>, align: Vec<Seq>) -> Self {
@@ -76,7 +183,120 @@ impl Siscan {
             pvalue_perm_num,
             scan_perm_num,
             max_pvalues,
+            null_model: NullModel::default(),
         }
+    }
+
+    /// Index (0..15) of the agreement pattern of a single column, using the
+    /// same conditions, in the same order, as [`Siscan::count_patterns`].
+    /// Equality is transitive, so every column matches exactly one pattern
+    /// (the 15 set partitions of four sequences); a unit test checks this
+    /// against `count_patterns` for every possible column.
+    #[inline]
+    pub fn pattern_index(a: u8, b: u8, c: u8, d: u8) -> usize {
+        let ab = a == b;
+        let bc = b == c;
+        let ac = a == c;
+        let ad = a == d;
+        let cd = c == d;
+        let bd = b == d;
+        if !ab && !ac && !ad && !bc && !bd && !cd {
+            0
+        } else if ab && !ac && !ad && !cd {
+            1
+        } else if ac && !ab && !ad && !bd {
+            2
+        } else if ad && !ab && !ac && !bc {
+            3
+        } else if bc && !ab && !bd && !ad {
+            4
+        } else if bd && !ab && !bc && !ac {
+            5
+        } else if cd && !bc && !ac && !ab {
+            6
+        } else if ab && cd && !bc {
+            7
+        } else if ac && bd && !bc {
+            8
+        } else if ad && bc && !ab {
+            9
+        } else if ab && bc && !ad {
+            10
+        } else if ab && bd && !ac {
+            11
+        } else if ac && cd && !ab {
+            12
+        } else if bc && cd && !ab {
+            13
+        } else {
+            14
+        }
+    }
+
+    /// Exact null z-scores for a window, given its observed pattern counts.
+    ///
+    /// Because each column's null distribution depends only on its own
+    /// pattern, the window's null mean and variance follow from the observed
+    /// histogram alone: `mean_k = sum_p n_p * q_pk` and
+    /// `var_k = sum_p n_p * q_pk * (1 - q_pk)`, with `q_pk` the probability
+    /// that a pattern-`p` column becomes pattern `k`. Integer arithmetic keeps
+    /// the zero-variance check exact.
+    pub fn exact_z_scores(pat_counts: &[usize; 15]) -> ([f64; 15], [f64; 9]) {
+        let t = null_table();
+        let mut m_pat = [0u64; 15];
+        let mut v_pat = [0u64; 15];
+        let mut m_sum = [0u64; 9];
+        let mut v_sum = [0u64; 9];
+        for (p, &n) in pat_counts.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            let n = n as u64;
+            for k in 0..15 {
+                let c = t.pat[p][k] as u64;
+                m_pat[k] += n * c;
+                v_pat[k] += n * c * (24 - c);
+            }
+            for j in 0..9 {
+                let c = t.sum[p][j] as u64;
+                m_sum[j] += n * c;
+                v_sum[j] += n * c * (24 - c);
+            }
+        }
+        let sums = Self::sum_pattern_counts(pat_counts);
+        let z_pat = std::array::from_fn(|k| exact_z(pat_counts[k], m_pat[k], v_pat[k]));
+        let z_sum = std::array::from_fn(|j| exact_z(sums[j], m_sum[j], v_sum[j]));
+        (z_pat, z_sum)
+    }
+
+    /// numpy's `permutation(4)` without the allocation: the same Fisher-Yates
+    /// steps and the same draws from the generator.
+    #[inline]
+    fn permutation4(rng: &mut NumpyRng) -> [usize; 4] {
+        let mut a = [0usize, 1, 2, 3];
+        for i in (1..4).rev() {
+            let j = rng.randint(i as u32 + 1) as usize;
+            a.swap(i, j);
+        }
+        a
+    }
+
+    /// Pattern counts for one vertically randomised replicate. Equivalent to
+    /// building the shuffled 4-row alignment and calling `count_patterns`, but
+    /// classifies each permuted column directly instead of materialising it.
+    #[inline]
+    fn permuted_pattern_counts(seqs: &[&[u8]; 4], rng: &mut NumpyRng) -> [usize; 15] {
+        let mut counts = [0usize; 15];
+        for col in 0..seqs[0].len() {
+            let p = Self::permutation4(rng);
+            counts[Self::pattern_index(
+                seqs[p[0]][col],
+                seqs[p[1]][col],
+                seqs[p[2]][col],
+                seqs[p[3]][col],
+            )] += 1;
+        }
+        counts
     }
 
     /// Count the 15 possible patterns across a 4-sequence column alignment.
@@ -259,6 +479,12 @@ impl Siscan {
         let ind = ps_ind.1;
 
         let p = Self::count_patterns(seqs);
+
+        if self.null_model == NullModel::Exact {
+            let (z_pat, z_sum) = Self::exact_z_scores(&p);
+            return if ps { z_pat[ind] } else { z_sum[ind] };
+        }
+
         let true_val = if ps {
             p[ind] as f64
         } else {
@@ -266,17 +492,8 @@ impl Siscan {
         };
 
         let mut null_dist = Vec::with_capacity(self.scan_perm_num);
-        let l = seqs[0].len();
         for _ in 0..self.scan_perm_num {
-            let mut a1 = vec![vec![0u8; l]; 4];
-            for c in 0..l {
-                let perm = rng.permutation(4);
-                for r in 0..4 {
-                    a1[r][c] = seqs[perm[r]][c];
-                }
-            }
-            let refs: [&[u8]; 4] = [&a1[0], &a1[1], &a1[2], &a1[3]];
-            let curr_p = Self::count_patterns(&refs);
+            let curr_p = Self::permuted_pattern_counts(seqs, rng);
             if ps {
                 null_dist.push(curr_p[ind] as f64);
             } else {
@@ -293,7 +510,7 @@ impl Siscan {
 
     /// Execute SiScan for a single triplet.
     pub fn execute(&self, trp: &mut Triplet, nodes: &[Node], root: usize, seed: i64) -> Vec<Event> {
-        let mut raw = Vec::new();
+        let raw = Vec::new();
         let mut py = PyRng::new(seed);
         let mut np = NumpyRng::new(seed as u32);
 
@@ -321,25 +538,47 @@ impl Siscan {
             let seq_array: [&[u8]; 4] = [a, b, c, d];
 
             let pat_counts = Self::count_patterns(&seq_array);
-            let sum_pat_counts = Self::sum_pattern_counts(&pat_counts);
-
-            let l = seq_array[0].len();
-            let mut p_counts = vec![[0usize; 15]; self.scan_perm_num];
-            let mut sum_p_counts = vec![[0usize; 9]; self.scan_perm_num];
-            for rep in 0..self.scan_perm_num {
-                let mut a1 = vec![vec![0u8; l]; 4];
-                for col in 0..l {
-                    let perm = np.permutation(4);
-                    for r in 0..4 {
-                        a1[r][col] = seq_array[perm[r]][col];
-                    }
+            let (z_pat, z_sum) = match self.null_model {
+                NullModel::Exact => Self::exact_z_scores(&pat_counts),
+                NullModel::Permutation => {
+                    self.permutation_z_scores(&seq_array, &pat_counts, &mut np)
                 }
-                let refs: [&[u8]; 4] = [&a1[0], &a1[1], &a1[2], &a1[3]];
-                let curr_p = Self::count_patterns(&refs);
-                p_counts[rep] = curr_p;
-                sum_p_counts[rep] = Self::sum_pattern_counts(&curr_p);
-            }
+            };
 
+            z_pattern_values[mid] = std::array::from_fn(|i| Some(z_pat[i]));
+            z_sum_values[mid] = z_sum.map(Some);
+
+            window += self.step_size;
+        }
+        self.finish(
+            trp,
+            nodes,
+            root,
+            selected,
+            z_pattern_values,
+            z_sum_values,
+            &mut np,
+            raw,
+        )
+    }
+
+    /// Monte Carlo null for one window: `scan_perm_num` vertically randomised
+    /// replicates, population mean and SD, as in the Python reference.
+    fn permutation_z_scores(
+        &self,
+        seq_array: &[&[u8]; 4],
+        pat_counts: &[usize; 15],
+        np: &mut NumpyRng,
+    ) -> ([f64; 15], [f64; 9]) {
+        let sum_pat_counts = Self::sum_pattern_counts(pat_counts);
+        let mut p_counts = vec![[0usize; 15]; self.scan_perm_num];
+        let mut sum_p_counts = vec![[0usize; 9]; self.scan_perm_num];
+        for rep in 0..self.scan_perm_num {
+            let curr_p = Self::permuted_pattern_counts(seq_array, np);
+            p_counts[rep] = curr_p;
+            sum_p_counts[rep] = Self::sum_pattern_counts(&curr_p);
+        }
+        {
             let mut z_pat = [0.0f64; 15];
             for num in 0..15 {
                 let mean =
@@ -369,13 +608,26 @@ impl Siscan {
                 }
                 z_sum[num] = (sum_pat_counts[num] as f64 - mean) / var.sqrt();
             }
-
-            z_pattern_values[mid] = std::array::from_fn(|i| Some(z_pat[i]));
-            z_sum_values[mid] = z_sum.map(Some);
-
-            window += self.step_size;
+            (z_pat, z_sum)
         }
+    }
 
+    /// Signal detection, breakpoint refinement and p-values, given the
+    /// per-window z-scores.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        trp: &mut Triplet,
+        nodes: &[Node],
+        root: usize,
+        selected: usize,
+        z_pattern_values: Vec<[Option<f64>; 14]>,
+        z_sum_values: Vec<[Option<f64>; 9]>,
+        np: &mut NumpyRng,
+        mut raw: Vec<Event>,
+    ) -> Vec<Event> {
+        let seq_len = trp.sequences[0].len();
+        let align_len = self.align[0].len();
         let mut seq_1_2: ZSeries = Vec::with_capacity(seq_len);
         let mut seq_1_3: ZSeries = Vec::with_capacity(seq_len);
         let mut seq_2_3: ZSeries = Vec::with_capacity(seq_len);
@@ -427,7 +679,7 @@ impl Siscan {
                 }
                 let out = &trp.sequences[selected];
                 let seqs: [&[u8]; 4] = [xx, yy, zz, out];
-                let p_val = stats::norm_sf(self.shuffle(&seqs, lr, &mut np));
+                let p_val = stats::norm_sf(self.shuffle(&seqs, lr, np));
                 if p_val < threshold {
                     raw.push(Event {
                         recombinant: recombinant.clone(),
@@ -479,6 +731,7 @@ mod tests {
     fn pattern_siscan() -> Siscan {
         let (r1, r2, r3, _) = pattern_rows();
         Siscan::new(vec![r1, r2, r3], 1, 20, true, 100, 10, 0.05)
+            .with_null_model(NullModel::Permutation)
     }
 
     #[test]
@@ -575,5 +828,133 @@ mod tests {
         ];
         assert_eq!(m1, expected1);
         assert_eq!(m2, expected2);
+    }
+
+    const NT: [u8; 4] = [b'A', b'C', b'G', b'T'];
+
+    #[test]
+    fn pattern_index_matches_count_patterns() {
+        for &a in &NT {
+            for &b_ in &NT {
+                for &c in &NT {
+                    for &d in &NT {
+                        let cols: [&[u8]; 4] = [&[a], &[b_], &[c], &[d]];
+                        let counts = Siscan::count_patterns(&cols);
+                        let expected = counts.iter().position(|&n| n == 1).unwrap();
+                        assert_eq!(counts.iter().sum::<usize>(), 1);
+                        assert_eq!(Siscan::pattern_index(a, b_, c, d), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The allocation-free replicate must consume the RNG identically and
+    /// produce the same counts as the original build-then-count code.
+    #[test]
+    fn permuted_counts_match_materialised() {
+        let (r1, r2, r3, d) = pattern_rows();
+        let seqs: [&[u8]; 4] = [&r1, &r2, &r3, &d];
+        let l = r1.len();
+        let mut fast = NumpyRng::new(7);
+        let mut slow = NumpyRng::new(7);
+        for _ in 0..200 {
+            let got = Siscan::permuted_pattern_counts(&seqs, &mut fast);
+            let mut a1 = vec![vec![0u8; l]; 4];
+            for c in 0..l {
+                let perm = slow.permutation(4);
+                for r in 0..4 {
+                    a1[r][c] = seqs[perm[r]][c];
+                }
+            }
+            let refs: [&[u8]; 4] = [&a1[0], &a1[1], &a1[2], &a1[3]];
+            assert_eq!(got, Siscan::count_patterns(&refs));
+        }
+    }
+
+    /// Every column type is spread over its patterns exactly as a uniformly
+    /// random row order would spread it.
+    #[test]
+    fn null_table_rows_are_distributions() {
+        let t = null_table();
+        for p in 0..15 {
+            assert_eq!(t.pat[p].iter().sum::<u32>(), 24);
+        }
+        assert_eq!(t.pat[14][14], 24);
+        assert_eq!(t.pat[0][0], 24);
+        for p in 1..7 {
+            assert!((1..7).all(|q| t.pat[p][q] == 4));
+        }
+        for p in 7..10 {
+            assert!((7..10).all(|q| t.pat[p][q] == 8));
+        }
+        for p in 10..14 {
+            assert!((10..14).all(|q| t.pat[p][q] == 6));
+        }
+    }
+
+    /// With many permutations the Monte Carlo null converges to the exact one.
+    #[test]
+    fn exact_null_matches_monte_carlo_limit() {
+        let (r1, r2, r3, d) = pattern_rows();
+        let seqs: [&[u8]; 4] = [&r1, &r2, &r3, &d];
+        let obs = Siscan::count_patterns(&seqs);
+        let obs_sum = Siscan::sum_pattern_counts(&obs);
+        let (z_pat, z_sum) = Siscan::exact_z_scores(&obs);
+
+        let n = 50_000usize;
+        let mut rng = NumpyRng::new(11);
+        let mut s1 = [0f64; 24];
+        let mut s2 = [0f64; 24];
+        for _ in 0..n {
+            let c = Siscan::permuted_pattern_counts(&seqs, &mut rng);
+            let s = Siscan::sum_pattern_counts(&c);
+            for k in 0..15 {
+                s1[k] += c[k] as f64;
+                s2[k] += (c[k] * c[k]) as f64;
+            }
+            for k in 0..9 {
+                s1[15 + k] += s[k] as f64;
+                s2[15 + k] += (s[k] * s[k]) as f64;
+            }
+        }
+        for k in 0..24 {
+            let mean = s1[k] / n as f64;
+            let var = s2[k] / n as f64 - mean * mean;
+            let (o, exact) = if k < 15 {
+                (obs[k] as f64, z_pat[k])
+            } else {
+                (obs_sum[k - 15] as f64, z_sum[k - 15])
+            };
+            if var < 1e-9 {
+                assert_eq!(exact, 0.0, "slot {k}: degenerate null must give z = 0");
+                continue;
+            }
+            let mc = (o - mean) / var.sqrt();
+            assert!(
+                (mc - exact).abs() < 0.05,
+                "slot {k}: mc {mc} vs exact {exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_shuffle_ignores_rng() {
+        let (r1, r2, r3, d) = pattern_rows();
+        let siscan = Siscan::new(
+            vec![r1.clone(), r2.clone(), r3.clone()],
+            1,
+            20,
+            true,
+            100,
+            10,
+            0.05,
+        );
+        assert_eq!(siscan.null_model, NullModel::Exact);
+        let seqs: [&[u8]; 4] = [&r1, &r2, &r3, &d];
+        let z1 = siscan.shuffle(&seqs, (true, 1), &mut NumpyRng::new(1));
+        let z2 = siscan.shuffle(&seqs, (true, 1), &mut NumpyRng::new(999));
+        assert_eq!(z1, z2);
+        assert!(z1.is_finite());
     }
 }

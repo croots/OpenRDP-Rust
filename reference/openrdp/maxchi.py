@@ -141,8 +141,11 @@ class MaxChi:
         chi2_values = [np.zeros(triplet.sequences.shape[1]) for _ in range(3)]
 
         for pair, (i, j) in enumerate(pairs):
-            seq1 = triplet.sequences[i]
-            seq2 = triplet.sequences[j]
+            # OpenRDP-Rust patch: the scan runs in polymorphic-site coordinates
+            # (k is bounded by poly_sites_align and mapped back through
+            # poly_sites), so slice the polymorphic-site alignment.
+            seq1 = triplet.poly_sites_align[i]
+            seq2 = triplet.poly_sites_align[j]
 
             # Initialize lists to map chi2 and p-values to window positions
 
@@ -199,7 +202,10 @@ class MaxChi:
             seq2 = triplet.sequences[j]
 
             # initalize variables to expand the window
-            left, right = best[2] - initial_window // 2, best[2] + initial_window // 2
+            # OpenRDP-Rust patch: bound the starting window to the alignment so
+            # negative indices cannot wrap around to the end of the sequence.
+            left = max(0, best[2] - initial_window // 2)
+            right = min(len(seq1) - 1, best[2] + initial_window // 2)
 
             fail_count, best_score = 0, 0
             while fail_count < fail:

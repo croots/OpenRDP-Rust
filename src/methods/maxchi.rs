@@ -111,8 +111,12 @@ impl MaxChi {
         let mut l_final: i64 = 0;
 
         for (pair, &(i, j)) in pairs.iter().enumerate() {
-            let seq1 = &trp.sequences[i];
-            let seq2 = &trp.sequences[j];
+            // The scan runs in polymorphic-site coordinates: `k` is bounded by
+            // `poly_len` and mapped back to the alignment through `poly_sites`,
+            // so the windows must be cut from the polymorphic-site alignment,
+            // not from the full sequences.
+            let seq1 = &trp.poly_sites_align[i];
+            let seq2 = &trp.poly_sites_align[j];
             let mut l = 0usize;
             let mut r = self.win_size;
 
@@ -161,12 +165,17 @@ impl MaxChi {
             let seq1 = &trp.sequences[i];
             let seq2 = &trp.sequences[j];
 
-            let mut left = best.2 as i64 - initial_window / 2;
-            let mut right = best.2 as i64 + initial_window / 2;
+            let ncols_i = ncols as i64;
+            // Bound the starting window to the alignment. For a peak within half
+            // a window of either end, the unbounded window starts at `left < 0`
+            // or `right >= ncols`, and the contraction steps below then slice out
+            // of range: a panic here, and a silent negative-index wrap-around
+            // in the Python reference.
+            let mut left = (best.2 as i64 - initial_window / 2).max(0);
+            let mut right = (best.2 as i64 + initial_window / 2).min(ncols_i - 1);
 
             let mut fail_count = 0usize;
             let mut best_score = 0.0f64;
-            let ncols_i = ncols as i64;
 
             while fail_count < fail {
                 let mut candidates: Vec<(&str, f64)> = Vec::new();
@@ -362,5 +371,97 @@ mod tests {
         for e in &out {
             assert!(e.start.as_int() <= e.end.as_int());
         }
+    }
+
+    /// Tiny deterministic generator so the regression tests need no RNG crate.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn nt(&mut self) -> u8 {
+            b"ACGT"[(self.next() % 4) as usize]
+        }
+    }
+
+    /// Recombinant `C` copies `A` before `bp` and `B` after it; `A`/`B` differ
+    /// at a fraction of sites, with long invariant stretches in between so the
+    /// polymorphic-site alignment is much shorter than the full one.
+    fn recombinant_triplet(rng: &mut Lcg, len: usize, bp: usize) -> Triplet {
+        let mut a = Vec::with_capacity(len);
+        let mut b_ = Vec::with_capacity(len);
+        for _ in 0..len {
+            let x = rng.nt();
+            a.push(x);
+            b_.push(if rng.next() % 2 == 0 { rng.nt() } else { x });
+        }
+        // C also carries a few private mutations; a perfectly clean split gives
+        // a degenerate 2x2 table that `calculate_chi2` rejects.
+        let c: Vec<u8> = (0..len)
+            .map(|i| {
+                let parent = if i < bp { a[i] } else { b_[i] };
+                if rng.next() % 40 == 0 {
+                    rng.nt()
+                } else {
+                    parent
+                }
+            })
+            .collect();
+        Triplet::new(
+            vec![a, b_, c],
+            vec!["A".into(), "B".into(), "C".into()],
+            TripletIdxs::Single(0, 1, 2),
+        )
+    }
+
+    /// Peaks within half a window of either alignment end used to push the
+    /// starting window out of range and panic while slicing.
+    #[test]
+    fn breakpoints_near_alignment_edges_do_not_panic() {
+        let mut settings = settings();
+        settings.insert("win_size".into(), "40".into());
+        let mut rng = Lcg(42);
+        let mut events = 0;
+        for trial in 0..300 {
+            let len = 80 + (rng.next() % 120) as usize;
+            let off = 1 + (rng.next() % 12) as usize;
+            let bp = if trial % 2 == 0 { off } else { len - off };
+            let trp = recombinant_triplet(&mut rng, len, bp);
+            let mc = MaxChi::from_settings(&settings, len);
+            for e in mc.execute(&trp, 100) {
+                let (s, t) = (e.start.as_int(), e.end.as_int());
+                assert!(
+                    0 <= s && s <= t && (t as usize) < len,
+                    "event {s}..{t} in len {len}"
+                );
+                events += 1;
+            }
+        }
+        assert!(events > 0, "test never exercised the breakpoint search");
+    }
+
+    /// The scan must read windows from the polymorphic-site alignment: the
+    /// chi2 peak for a clean single breakpoint should land near it, which it
+    /// does not when windows are cut from the full sequences.
+    #[test]
+    fn scan_uses_polymorphic_sites() {
+        let mut settings = settings();
+        settings.insert("win_size".into(), "60".into());
+        let mut rng = Lcg(7);
+        let len = 600;
+        let bp = 300;
+        let trp = recombinant_triplet(&mut rng, len, bp);
+        let mc = MaxChi::from_settings(&settings, len);
+        let out = mc.execute(&trp, 100);
+        assert_eq!(out.len(), 1, "expected exactly one event, got {out:?}");
+        let (s, t) = (out[0].start.as_int() as usize, out[0].end.as_int() as usize);
+        assert!(
+            s.abs_diff(bp) < 120 || t.abs_diff(bp) < 120,
+            "event {s}..{t}, breakpoint {bp}"
+        );
     }
 }

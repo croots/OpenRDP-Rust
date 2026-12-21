@@ -18,10 +18,46 @@ class node:
         self.terminal = terminal # is terminal branch 
 
         
+def _num(value):
+    """Numeric value of a coordinate or p-value (3Seq reports
+    coordinates and p-values as strings, which must not be compared as text)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float('nan')
+
+
+def merge_regions(regions):
+    """
+    OpenRDP-Rust patch: sort-and-sweep interval merge.
+    Overlapping or touching regions are merged - eg [1, 5] and [3, 7] become
+    [1, 7] - and each merged region reports the smallest p-value among the
+    regions it absorbed. The original values are kept, not converted.
+
+    Replaces the old loop, which removed items from the list it was iterating
+    over and so silently dropped every other separate region, and which kept
+    the p-value of whichever region happened to come first.
+    """
+    regions = sorted(regions, key=lambda r: (_num(r[0]), _num(r[1])))  # stable
+    merged = []
+    for region in regions:
+        region = list(region)
+        if merged and _num(region[0]) <= _num(merged[-1][1]):
+            cur = merged[-1]
+            if _num(region[1]) > _num(cur[1]):
+                cur[1] = region[1]
+            if _num(region[2]) < _num(cur[2]):
+                cur[2] = region[2]
+        else:
+            merged.append(region)
+    return merged
+
+
 def merge_breakpoints(raw_results):
     """
     took from siscan
     added max_pvalue clause
+    OpenRDP-Rust patch: overlap merging now uses merge_regions (see above).
     """
     results_dict = {}
     results = []
@@ -37,31 +73,9 @@ def merge_breakpoints(raw_results):
             results_dict[key] = []
         results_dict[key].append(raw_results[i][2:])
 
-    # Merge any locations that overlap - eg [1, 5] and [3, 7] would become [1, 7]
     for key in results_dict:
-        merged_regions = []
-        for region in results_dict[key]:
-            region = list(region)
-            old_regions = list(results_dict[key])
-            for region2 in old_regions:
-                start = region[0]
-                end = region[1]
-                start2 = region2[0]
-                end2 = region2[1]
-                if start <= start2 <= end or start <= end2 <= end:
-                    region[0] = min(start, start2)
-                    region[1] = max(end, end2)
-                    results_dict[key].remove(region2)
-            merged_regions.append(region)
-
-        # Output the results
-        for region in merged_regions:
-            rec_name = key[0]
-            parents = key[1]
-            start = region[0]
-            end = region[1]
-            p_value = region[2]
-            results.append((rec_name, parents, start, end, p_value))
+        for start, end, p_value in merge_regions(results_dict[key]):
+            results.append((key[0], key[1], start, end, p_value))
 
     return results
 

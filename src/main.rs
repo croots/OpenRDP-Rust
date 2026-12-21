@@ -1,11 +1,13 @@
 //! Command-line interface for OpenRDP.
 
 use std::fs::File;
+use std::io::{BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
 
+use openrdp::methods::siscan::NullModel;
 use openrdp::scanner::{MethodKind, Scanner};
 
 #[derive(Parser)]
@@ -41,6 +43,20 @@ struct Cli {
     /// Number of times to try maximizing the Chi2 window. Defaults to 100
     #[arg(short = 'f', long = "fail")]
     fail: Option<usize>,
+
+    /// SiScan: use the original 100-permutation Monte Carlo null instead of the
+    /// exact analytic null. Slow, but reproduces the Python reference bit for bit.
+    #[arg(long = "parity")]
+    parity: bool,
+
+    /// Suppress the progress display on stderr (shown by default on a terminal).
+    #[arg(short = 'q', long = "quiet", conflicts_with = "progress")]
+    quiet: bool,
+
+    /// Report progress even when stderr is not a terminal (e.g. cluster logs);
+    /// a plain status line is written every 30 s.
+    #[arg(long = "progress")]
+    progress: bool,
 }
 
 fn main() -> Result<()> {
@@ -70,13 +86,20 @@ fn main() -> Result<()> {
         cli.seed.unwrap_or(3),
         cli.fail.unwrap_or(100),
     )?;
+    if cli.parity {
+        scanner.siscan_null = NullModel::Permutation;
+    }
+    scanner.progress = cli.progress || (!cli.quiet && std::io::stderr().is_terminal());
 
     let results = scanner.run_scans(&cli.infile, cli.ref_file.as_ref())?;
     println!("{}", results.display());
 
     if let Some(outfile) = &cli.outfile {
-        let mut file = File::create(outfile)?;
+        // Buffered: each row is several small writes, which unbuffered cost
+        // one syscall apiece (seconds for large result sets).
+        let mut file = BufWriter::new(File::create(outfile)?);
         results.write_csv(&mut file)?;
+        file.flush()?;
     }
 
     Ok(())

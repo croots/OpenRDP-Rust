@@ -323,52 +323,19 @@ impl Bootscan {
         raw
     }
 
-    /// Merge overlapping breakpoint locations (Bootscan's own algorithm).
+    /// Merge overlapping breakpoint locations, then keep regions whose
+    /// (smallest) p-value is below `max_pvalue`.
+    ///
+    /// OpenRDP-Rust fix: uses the shared sort-and-sweep merge. Bootscan's own
+    /// loop re-appended the last absorbed region after the sweep, so it was
+    /// reported a second time as a separate event, and it kept the first
+    /// region's p-value rather than the smallest.
     pub fn merge_breakpoints(&self, raw_results: Vec<Event>) -> Vec<Event> {
-        let mut raw = raw_results;
-        raw.sort();
-
-        let mut keys: Vec<(String, Vec<String>)> = Vec::new();
-        let mut groups: Vec<Vec<(PyVal, PyVal, PyVal)>> = Vec::new();
-        for e in &raw {
-            let mut parents = e.parents.clone();
-            parents.sort();
-            let key = (e.recombinant.clone(), parents);
-            let idx = match keys.iter().position(|k| *k == key) {
-                Some(i) => i,
-                None => {
-                    keys.push(key);
-                    groups.push(Vec::new());
-                    groups.len() - 1
-                }
-            };
-            groups[idx].push((e.start.clone(), e.end.clone(), e.pvalue.clone()));
-        }
+        let (keys, groups) = crate::common::group_events(raw_results);
 
         let mut results = Vec::new();
-        for (ki, group) in groups.iter().enumerate() {
-            let mut regions = group.clone();
-            regions.sort_by(|a, b| b.cmp(a)); // sorted(reverse=True), stable
-            let mut merged_regions: Vec<(PyVal, PyVal, PyVal)> = Vec::new();
-
-            while !regions.is_empty() {
-                let region = regions.pop().unwrap();
-                let mut merged = region;
-                if regions.is_empty() {
-                    merged_regions.push(merged);
-                    break;
-                }
-                let mut next_region = regions.pop().unwrap();
-                while merged.1 >= next_region.0 {
-                    merged.1 = merged.1.clone().max(next_region.1.clone());
-                    if regions.is_empty() {
-                        break;
-                    }
-                    next_region = regions.pop().unwrap();
-                }
-                merged_regions.push(merged);
-                regions.push(next_region);
-            }
+        for (ki, group) in groups.into_iter().enumerate() {
+            let merged_regions = crate::common::merge_regions(group);
 
             for region in merged_regions {
                 if region.2.as_f64() < self.max_pvalue {
@@ -383,5 +350,56 @@ impl Bootscan {
             }
         }
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(start: i64, end: i64, p: f64) -> Event {
+        Event {
+            recombinant: "R".to_string(),
+            parents: vec!["A".to_string(), "B".to_string()],
+            start: PyVal::Int(start),
+            end: PyVal::Int(end),
+            pvalue: PyVal::Float(p),
+        }
+    }
+
+    fn bootscan(max_pvalue: f64) -> Bootscan {
+        Bootscan {
+            win_size: 200,
+            step_size: 20,
+            num_replicates: 100,
+            random_seed: 3,
+            cutoff: 0.7,
+            max_pvalue,
+            use_distances: true,
+            align: Vec::new(),
+            ref_align: None,
+        }
+    }
+
+    #[test]
+    fn merge_does_not_duplicate_absorbed_region() {
+        // The old loop returned [1, 20, 0.03] and a duplicate [5, 20, 0.01].
+        let out = bootscan(0.05).merge_breakpoints(vec![ev(1, 10, 0.03), ev(5, 20, 0.01)]);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start.as_int(), out[0].end.as_int()), (1, 20));
+        assert_eq!(out[0].pvalue.as_f64(), 0.01);
+    }
+
+    #[test]
+    fn merge_filters_on_smallest_p() {
+        // [1, 20] passes on its smallest p (0.01); [100, 120] has none below 0.05.
+        let out = bootscan(0.05).merge_breakpoints(vec![
+            ev(1, 10, 0.2),
+            ev(5, 20, 0.01),
+            ev(100, 110, 0.3),
+            ev(105, 120, 0.06),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start.as_int(), out[0].end.as_int()), (1, 20));
     }
 }

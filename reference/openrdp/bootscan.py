@@ -6,7 +6,7 @@ import h5py
 
 import numpy as np
 from scipy.spatial.distance import pdist, cdist
-from openrdp.common import jc_distance
+from openrdp.common import jc_distance, merge_regions
 from tempfile import NamedTemporaryFile
 
 
@@ -320,40 +320,12 @@ class Bootscan:
             results_dict[key].append(self.raw_results[i][2:])
 
         # Merge any locations that overlap - eg [1, 5] and [3, 7] would become [1, 7]
+        # OpenRDP-Rust patch: use the shared sort-and-sweep merge. The previous
+        # loop re-appended the last absorbed region after the sweep, emitting it
+        # a second time as its own event, and kept the first region's p-value
+        # rather than the smallest.
         for key in results_dict:
-            merged_regions = []
-
-            regions = list(sorted(results_dict[key], reverse = True))
-            while len(regions) != 0:
-                region = regions.pop()
-                merged = list(region)
-                if len(regions) == 0:
-                    merged_regions.append(merged)
-                    break
-                next_region = regions.pop()
-                while merged[1] >= next_region[0]:
-                    merged[1] = max(merged[1], next_region[1])
-                    if len(regions) == 0: break
-                    next_region = regions.pop()
-                merged_regions.append(merged)
-                regions.append(next_region)
-            
-            '''
-            for region in results_dict[key]:
-                region = list(region)
-                old_regions = list(results_dict[key])
-                for region2 in old_regions:
-                    start = region[0]
-                    end = region[1]
-                    start2 = region2[0]
-                    end2 = region2[1]
-                    if start <= start2 <= end or start <= end2 <= end:
-                        region[0] = min(start,start2)
-                        region[1] = max(end, end2)
-                        results_dict[key].remove(region2)
-                merged_regions.append(region)
-            '''
-
+            merged_regions = merge_regions(results_dict[key])
 
             # Output the results
             for region in merged_regions:

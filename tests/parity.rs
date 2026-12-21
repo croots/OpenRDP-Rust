@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use openrdp::methods::siscan::NullModel;
 use openrdp::scanner::{MethodKind, Scanner};
 
 struct Case {
@@ -132,6 +133,8 @@ fn parity_with_python_goldens() {
             100,
         )
         .unwrap();
+        // Goldens come from the Python reference, which uses the Monte Carlo null.
+        scanner.siscan_null = NullModel::Permutation;
         let results = scanner.run_scans(infile, reference).unwrap();
 
         let mut actual_csv = Vec::new();

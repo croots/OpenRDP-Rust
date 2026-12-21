@@ -17,8 +17,9 @@ use crate::methods::chimaera::Chimaera;
 use crate::methods::geneconv::GeneConv;
 use crate::methods::maxchi::MaxChi;
 use crate::methods::rdp::RdpMethod;
-use crate::methods::siscan::Siscan;
+use crate::methods::siscan::{NullModel, Siscan};
 use crate::methods::threeseq::ThreeSeq;
+use crate::progress::{fmt_secs, triplet_count, Progress};
 use crate::pyfmt::py_fmt_sci;
 
 /// Identifiers for the available recombination detection methods.
@@ -206,6 +207,11 @@ pub struct Scanner {
     pub alignment: Vec<Seq>,
     pub ref_names: Vec<String>,
     pub ref_align: Option<Vec<Seq>>,
+    /// How SiScan builds its null distribution. `Exact` (default) is fast and
+    /// deterministic; `Permutation` reproduces the Python reference exactly.
+    pub siscan_null: NullModel,
+    /// Report triplet-scan progress on stderr.
+    pub progress: bool,
 }
 
 impl Scanner {
@@ -235,6 +241,8 @@ impl Scanner {
             alignment: Vec::new(),
             ref_names: Vec::new(),
             ref_align: None,
+            siscan_null: NullModel::default(),
+            progress: false,
         })
     }
 
@@ -326,6 +334,7 @@ impl Scanner {
             .then(|| Chimaera::from_settings(&self.config.section_map("Chimaera"), n_cols));
         let siscan = selected.contains(&MethodKind::Siscan).then(|| {
             Siscan::from_settings(&self.config.section_map("Siscan"), self.alignment.clone())
+                .with_null_model(self.siscan_null)
         });
         let rdp = selected
             .contains(&MethodKind::Rdp)
@@ -338,70 +347,85 @@ impl Scanner {
             )
         });
 
+        let n_ref = self.ref_align.as_ref().map(|r| r.len());
+        let n_triplets = triplet_count(n_seqs, n_ref);
+        let internal: Vec<&str> = selected
+            .iter()
+            .filter(|m| !matches!(m, MethodKind::Geneconv | MethodKind::Threeseq))
+            .map(|m| m.alias())
+            .collect();
+        let t0 = std::time::Instant::now();
+        self.status(&format!(
+            "{n_seqs} sequences x {n_cols} columns{}",
+            n_ref
+                .map(|m| format!(", {m} references"))
+                .unwrap_or_default()
+        ));
+
         // UPGMA tree for SiScan.
+        self.status("building UPGMA tree");
         let (mut nodes, matrix) = setup_upgma(&self.alignment, &self.seq_names);
         let mut headers: Vec<usize> = (0..self.alignment.len()).collect();
         let (root, _) = upgma(&mut nodes, &mut headers, &matrix);
         let nodes: Vec<Node> = nodes;
 
+        if bootscan.is_some() {
+            self.status("bootscan: building bootstrap distance matrices");
+        }
         let mats: Option<BootscanMatrices> = bootscan.as_ref().map(|b| b.scanning_phase());
 
-        let n_ref = self.ref_align.as_ref().map(|r| r.len());
         let ref_align_ref: Option<&[Seq]> = self.ref_align.as_deref();
         let ref_names_ref: Option<&[String]> = if has_ref {
             Some(self.ref_names.as_slice())
         } else {
             None
         };
-        let accum = TripletIdxGenerator::new(n_seqs, n_ref)
-            .par_bridge()
-            .fold(Accum::default, |mut acc, idx| {
-                let mut trp = build_triplet(
-                    &self.alignment,
-                    &self.seq_names,
-                    ref_align_ref,
-                    ref_names_ref,
-                    idx,
-                );
-                // Execution order mirrors the Python `tmethods` dict order:
-                // bootscan, maxchi, siscan, chimaera, rdp. SiScan mutates the
-                // triplet in place, so it must run before chimaera/rdp.
-                if let (Some(b), Some(m)) = (&bootscan, &mats) {
-                    acc.bootscan.extend(b.execute(idx, &trp, m));
-                }
-                if let Some(mc) = &maxchi {
-                    acc.maxchi.extend(mc.execute(&trp, self.fail));
-                }
-                if let Some(sc) = &siscan {
-                    acc.siscan
-                        .extend(sc.execute(&mut trp, &nodes, root, self.seed));
-                }
-                if let Some(ch) = &chimaera {
-                    acc.chimaera.extend(ch.execute(&trp, self.fail));
-                }
-                if let Some(r) = &rdp {
-                    acc.rdp.extend(r.execute(&trp));
-                }
-                acc
-            })
-            .reduce(Accum::default, merge_accum);
 
-        let mut results = ScanResults::empty();
+        let run_internal = !internal.is_empty();
+        let progress = Progress::new(format!("scanning ({})", internal.join(", ")), n_triplets);
+        let show_progress = self.progress && run_internal;
+        let accum = std::thread::scope(|scope| {
+            if show_progress {
+                scope.spawn(|| progress.run_reporter());
+            }
+            let accum = self.scan_triplets(
+                run_internal,
+                n_seqs,
+                n_ref,
+                ref_align_ref,
+                ref_names_ref,
+                (&bootscan, &mats, &maxchi, &siscan, &chimaera, &rdp),
+                (&nodes, root),
+                &progress,
+            );
+            progress.finish();
+            accum
+        });
+        if run_internal {
+            self.status(&format!(
+                "triplet scan finished in {}",
+                fmt_secs(t0.elapsed().as_secs_f64())
+            ));
+        }
 
-        if selected.contains(&MethodKind::Geneconv) {
-            let geneconv = GeneConv::from_settings(&self.config.section_map("Geneconv"));
-            self.print("Starting GENECONV Analysis");
-            let events = geneconv.execute(infile.as_ref())?;
-            self.print("Finished GENECONV Analysis");
-            results.dict[0].1 = events;
+        let mut results = self.run_external(&selected, infile.as_ref())?;
+
+        if run_internal {
+            let raw = [
+                ("bootscan", accum.bootscan.len()),
+                ("maxchi", accum.maxchi.len()),
+                ("siscan", accum.siscan.len()),
+                ("chimaera", accum.chimaera.len()),
+                ("rdp", accum.rdp.len()),
+            ];
+            let counts: Vec<String> = raw
+                .iter()
+                .filter(|(m, _)| internal.contains(m))
+                .map(|(m, n)| format!("{m} {n}"))
+                .collect();
+            self.status(&format!("merging raw events ({})", counts.join(", ")));
         }
-        if selected.contains(&MethodKind::Threeseq) {
-            let three_seq = ThreeSeq::new(infile.as_ref());
-            self.print("Starting 3Seq Analysis");
-            let events = three_seq.execute()?;
-            self.print("Finished 3Seq Analysis");
-            results.dict[5].1 = events;
-        }
+        let t_merge = std::time::Instant::now();
 
         for (method, events) in results.dict.iter_mut() {
             match method {
@@ -417,8 +441,101 @@ impl Scanner {
                 _ => {}
             }
         }
+        if run_internal {
+            self.status(&format!(
+                "merge finished in {}; total {}",
+                fmt_secs(t_merge.elapsed().as_secs_f64()),
+                fmt_secs(t0.elapsed().as_secs_f64())
+            ));
+        }
 
-        let _ = has_ref;
+        Ok(results)
+    }
+
+    /// Progress/status line on stderr (only when progress reporting is on).
+    fn status(&self, msg: &str) {
+        if self.progress {
+            eprintln!("[openrdp] {msg}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn scan_triplets(
+        &self,
+        run_internal: bool,
+        n_seqs: usize,
+        n_ref: Option<usize>,
+        ref_align_ref: Option<&[Seq]>,
+        ref_names_ref: Option<&[String]>,
+        methods: (
+            &Option<Bootscan>,
+            &Option<BootscanMatrices>,
+            &Option<MaxChi>,
+            &Option<Siscan>,
+            &Option<Chimaera>,
+            &Option<RdpMethod>,
+        ),
+        tree: (&[Node], usize),
+        progress: &Progress,
+    ) -> Accum {
+        if !run_internal {
+            return Accum::default();
+        }
+        let (bootscan, mats, maxchi, siscan, chimaera, rdp) = methods;
+        let (nodes, root) = tree;
+        TripletIdxGenerator::new(n_seqs, n_ref)
+            .par_bridge()
+            .fold(Accum::default, |mut acc, idx| {
+                let mut trp = build_triplet(
+                    &self.alignment,
+                    &self.seq_names,
+                    ref_align_ref,
+                    ref_names_ref,
+                    idx,
+                );
+                // Execution order mirrors the Python `tmethods` dict order:
+                // bootscan, maxchi, siscan, chimaera, rdp. SiScan mutates the
+                // triplet in place, so it must run before chimaera/rdp.
+                if let (Some(b), Some(m)) = (bootscan, mats) {
+                    acc.bootscan.extend(b.execute(idx, &trp, m));
+                }
+                if let Some(mc) = maxchi {
+                    acc.maxchi.extend(mc.execute(&trp, self.fail));
+                }
+                if let Some(sc) = siscan {
+                    acc.siscan
+                        .extend(sc.execute(&mut trp, nodes, root, self.seed));
+                }
+                if let Some(ch) = chimaera {
+                    acc.chimaera.extend(ch.execute(&trp, self.fail));
+                }
+                if let Some(r) = rdp {
+                    acc.rdp.extend(r.execute(&trp));
+                }
+                progress.inc();
+                acc
+            })
+            .reduce(Accum::default, merge_accum)
+    }
+
+    /// Run the external GENECONV / 3Seq binaries, if selected.
+    fn run_external(&self, selected: &[MethodKind], infile: &Path) -> Result<ScanResults> {
+        let mut results = ScanResults::empty();
+
+        if selected.contains(&MethodKind::Geneconv) {
+            let geneconv = GeneConv::from_settings(&self.config.section_map("Geneconv"));
+            self.print("Starting GENECONV Analysis");
+            let events = geneconv.execute(infile)?;
+            self.print("Finished GENECONV Analysis");
+            results.dict[0].1 = events;
+        }
+        if selected.contains(&MethodKind::Threeseq) {
+            let three_seq = ThreeSeq::new(infile);
+            self.print("Starting 3Seq Analysis");
+            let events = three_seq.execute()?;
+            self.print("Finished 3Seq Analysis");
+            results.dict[5].1 = events;
+        }
         Ok(results)
     }
 }

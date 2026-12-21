@@ -1,6 +1,6 @@
 //! Common data structures and algorithms shared by the detection methods.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 
 use crate::pyfmt::py_float_repr;
@@ -790,64 +790,98 @@ impl Ord for Event {
     }
 }
 
-type Region = (PyVal, PyVal, PyVal);
+pub type Region = (PyVal, PyVal, PyVal);
 
-/// Merge overlapping breakpoint locations, mirroring
-/// `openrdp.common.merge_breakpoints` (including its in-place list mutation).
-pub fn merge_breakpoints(raw_results: Vec<Event>) -> Vec<Event> {
+/// Sort raw events and group their regions by (recombinant, sorted parents),
+/// with groups in first-seen order (the iteration order of the Python dict).
+/// The index map keeps this O(n); a linear search over the keys was
+/// O(n * groups) and dominated large runs (about 270 s for 100 sequences).
+pub fn group_events(raw_results: Vec<Event>) -> (Vec<(String, Vec<String>)>, Vec<Vec<Region>>) {
     let mut raw = raw_results;
     raw.sort();
 
     let mut keys: Vec<(String, Vec<String>)> = Vec::new();
     let mut groups: Vec<Vec<Region>> = Vec::new();
+    let mut index: HashMap<(String, Vec<String>), usize> = HashMap::new();
 
-    for e in &raw {
-        let mut parents = e.parents.clone();
+    for e in raw {
+        let mut parents = e.parents;
         parents.sort();
-        let key = (e.recombinant.clone(), parents);
-        let idx = match keys.iter().position(|k| *k == key) {
-            Some(i) => i,
+        let key = (e.recombinant, parents);
+        let idx = match index.get(&key) {
+            Some(&i) => i,
             None => {
+                let i = keys.len();
+                index.insert(key.clone(), i);
                 keys.push(key);
                 groups.push(Vec::new());
-                groups.len() - 1
+                i
             }
         };
-        groups[idx].push((e.start.clone(), e.end.clone(), e.pvalue.clone()));
+        groups[idx].push((e.start, e.end, e.pvalue));
     }
+    (keys, groups)
+}
 
-    let mut results = Vec::new();
-    for (ki, group) in groups.iter_mut().enumerate() {
-        let mut merged_regions: Vec<Region> = Vec::new();
-        let mut i = 0usize;
-        while i < group.len() {
-            let mut region = group[i].clone();
-            let old_regions = group.clone();
-            for region2 in old_regions.iter() {
-                let start = region.0.clone();
-                let end = region.1.clone();
-                let start2 = region2.0.clone();
-                let end2 = region2.1.clone();
-                let cond = (start <= start2 && start2 <= end) || (start <= end2 && end2 <= end);
-                if cond {
-                    region.0 = start.clone().min(start2);
-                    region.1 = end.clone().max(end2);
-                    if let Some(pos) = group.iter().position(|g| g == region2) {
-                        group.remove(pos);
-                    }
+/// Numeric value of a coordinate or p-value. 3Seq reports coordinates and
+/// p-values as strings, so values are
+/// compared as numbers, never as text (`"100" < "20"` as text). A value that
+/// does not parse is NaN, so it never wins a minimum.
+fn num(v: &PyVal) -> f64 {
+    match v {
+        PyVal::Int(i) => *i as f64,
+        PyVal::Float(f) => *f,
+        PyVal::Str(s) => s.trim().parse().unwrap_or(f64::NAN),
+    }
+}
+
+/// Merge overlapping or touching intervals with a sort-and-sweep, e.g.
+/// `[1, 5]` and `[3, 7]` become `[1, 7]`. Each merged interval reports the
+/// smallest p-value among the intervals it absorbed. Original values are kept
+/// (not re-typed), so output formatting is unchanged.
+///
+/// OpenRDP-Rust fix: the Python `merge_breakpoints` removed items from the list
+/// it was iterating over, silently dropping every other separate region, and
+/// kept the p-value of whichever region came first. Bootscan's own merge
+/// re-emitted the last absorbed region as an extra event.
+pub fn merge_regions(mut regions: Vec<Region>) -> Vec<Region> {
+    // Stable sort, so ties keep the (deterministic) raw-event order.
+    regions.sort_by(|a, b| {
+        num(&a.0)
+            .total_cmp(&num(&b.0))
+            .then_with(|| num(&a.1).total_cmp(&num(&b.1)))
+    });
+    let mut merged: Vec<Region> = Vec::with_capacity(regions.len());
+    for r in regions {
+        match merged.last_mut() {
+            Some(cur) if num(&r.0) <= num(&cur.1) => {
+                if num(&r.1) > num(&cur.1) {
+                    cur.1 = r.1;
+                }
+                if num(&r.2) < num(&cur.2) {
+                    cur.2 = r.2;
                 }
             }
-            merged_regions.push(region);
-            i += 1;
+            _ => merged.push(r),
         }
+    }
+    merged
+}
 
-        for region in merged_regions {
+/// Merge overlapping breakpoint locations per (recombinant, parents) group.
+/// Corrected counterpart of `openrdp.common.merge_breakpoints`; the patched
+/// reference implements the same algorithm.
+pub fn merge_breakpoints(raw_results: Vec<Event>) -> Vec<Event> {
+    let (keys, groups) = group_events(raw_results);
+    let mut results = Vec::new();
+    for ((recombinant, parents), group) in keys.into_iter().zip(groups) {
+        for (start, end, pvalue) in merge_regions(group) {
             results.push(Event {
-                recombinant: keys[ki].0.clone(),
-                parents: keys[ki].1.clone(),
-                start: region.0,
-                end: region.1,
-                pvalue: region.2,
+                recombinant: recombinant.clone(),
+                parents: parents.clone(),
+                start,
+                end,
+                pvalue,
             });
         }
     }
@@ -857,6 +891,90 @@ pub fn merge_breakpoints(raw_results: Vec<Event>) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ev(rec: &str, start: PyVal, end: PyVal, p: PyVal) -> Event {
+        Event {
+            recombinant: rec.to_string(),
+            parents: vec!["B".to_string(), "A".to_string()],
+            start,
+            end,
+            pvalue: p,
+        }
+    }
+
+    fn spans(events: &[Event]) -> Vec<(i64, i64, f64)> {
+        events
+            .iter()
+            .map(|e| (e.start.as_int(), e.end.as_int(), e.pvalue.as_f64()))
+            .collect()
+    }
+
+    fn int_ev(start: i64, end: i64, p: f64) -> Event {
+        ev("R", PyVal::Int(start), PyVal::Int(end), PyVal::Float(p))
+    }
+
+    #[test]
+    fn merge_keeps_every_disjoint_region() {
+        // The Python loop dropped the 2nd and 4th of these.
+        let raw = vec![
+            int_ev(10, 20, 0.1),
+            int_ev(30, 40, 0.2),
+            int_ev(50, 60, 0.3),
+            int_ev(70, 80, 0.4),
+        ];
+        assert_eq!(
+            spans(&merge_breakpoints(raw)),
+            vec![(10, 20, 0.1), (30, 40, 0.2), (50, 60, 0.3), (70, 80, 0.4)]
+        );
+    }
+
+    #[test]
+    fn merge_overlap_touching_containment_and_min_p() {
+        let raw = vec![
+            int_ev(300, 330, 0.04),
+            int_ev(40, 60, 0.001), // overlaps [10, 50]; smallest p
+            int_ev(10, 50, 0.03),
+            int_ev(60, 70, 0.02),   // touches 60: merged
+            int_ev(15, 25, 0.5),    // contained
+            int_ev(331, 340, 0.01), // starts after 330: separate
+        ];
+        assert_eq!(
+            spans(&merge_breakpoints(raw)),
+            vec![(10, 70, 0.001), (300, 330, 0.04), (331, 340, 0.01)]
+        );
+    }
+
+    #[test]
+    fn merge_compares_string_values_numerically() {
+        // 3Seq reports coordinates and p-values as strings. As text, "100" < "20"
+        // and "1e-05" > "0.5".
+        let s = |v: &str| PyVal::Str(v.to_string());
+        let raw = vec![
+            ev("R", s("20"), s("90"), s("0.5")),
+            ev("R", s("80"), s("100"), s("1e-05")),
+            ev("R", s("150"), s("200"), s("0.2")),
+        ];
+        let out = merge_breakpoints(raw);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].start, s("20"));
+        assert_eq!(out[0].end, s("100"));
+        assert_eq!(out[0].pvalue, s("1e-05")); // original text kept
+        assert_eq!(out[1].start, s("150"));
+    }
+
+    #[test]
+    fn merge_groups_by_recombinant_and_unordered_parents() {
+        let mut other = int_ev(10, 20, 0.1);
+        other.parents.reverse(); // same pair, other order: same group
+        let raw = vec![
+            int_ev(15, 30, 0.2),
+            other,
+            ev("S", PyVal::Int(10), PyVal::Int(20), PyVal::Float(0.3)),
+        ];
+        let out = merge_breakpoints(raw);
+        assert_eq!(spans(&out), vec![(10, 30, 0.1), (10, 20, 0.3)]);
+        assert_eq!(out[0].parents, vec!["A".to_string(), "B".to_string()]);
+    }
 
     fn matrix_from(rows: &[[f64; 4]]) -> Vec<Vec<f64>> {
         rows.iter().map(|r| r.to_vec()).collect()

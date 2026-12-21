@@ -8,6 +8,7 @@ pub mod common;
 pub mod config;
 pub mod methods;
 pub mod paths;
+pub mod progress;
 pub mod pyfmt;
 pub mod rng;
 pub mod scanner;

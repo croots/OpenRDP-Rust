@@ -269,8 +269,22 @@ pub fn norm_ppf(p: f64) -> f64 {
     x
 }
 
-/// Pearson correlation coefficient.
+/// Pearson correlation coefficient, matching `scipy.stats.pearsonr`: the result
+/// is clipped to [-1, 1], and for two points (the only case used, via
+/// `identify_recombinant`) it is rounded to exactly -1 or 1. Without this,
+/// rounding error such as -1.0000000000000002 broke ties in
+/// `identify_recombinant`'s argmin differently from Python, so the wrong
+/// sequence of a triplet was sometimes labelled the recombinant.
 pub fn pearson_r(x: &[f64], y: &[f64]) -> f64 {
+    let r = pearson_r_raw(x, y).clamp(-1.0, 1.0); // clamp keeps NaN
+    if x.len() == 2 {
+        r.round()
+    } else {
+        r
+    }
+}
+
+fn pearson_r_raw(x: &[f64], y: &[f64]) -> f64 {
     let n = x.len() as f64;
     let mx = x.iter().sum::<f64>() / n;
     let my = y.iter().sum::<f64>() / n;
@@ -477,6 +491,15 @@ mod tests {
     fn pearson_r_two_points() {
         assert_relative_eq!(pearson_r(&[1.0, 2.0], &[2.0, 4.0]), 1.0, epsilon = 1e-12);
         assert_relative_eq!(pearson_r(&[1.0, 2.0], &[4.0, 2.0]), -1.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn pearson_r_two_points_is_exact_like_scipy() {
+        // The plain formula gives -1.0000000000000002 here; scipy returns -1.0.
+        let (x, y) = ([0.148631, 0.134847], [0.195478, 0.236617]);
+        assert_ne!(pearson_r_raw(&x, &y), -1.0);
+        assert_eq!(pearson_r(&x, &y), -1.0);
+        assert!(pearson_r(&[1.0, 1.0], &[2.0, 3.0]).is_nan());
     }
 
     #[test]
