@@ -306,8 +306,10 @@ Benchmarks, complexity notes and the scripts that reproduce them are in
 measured against commit `9c89f90`, rebuilt from git, including a comparison
 with the original, unpatched Python OpenRDP. Headlines (16 threads):
 
+* Against the unpatched Python original on 15–25 sequences: 210–1,800× faster
+  for each method, and 63,000× for SiScan (2 h → 0.11 s).
 * The Rust port runs the standard test fixtures 160–730× faster than the
-  Python reference.
+  patched Python reference.
 * SiScan's exact null: 15 sequences 9.9 s → 0.089 s (111×), 25 sequences
   54.2 s → 0.35 s (156×), 100 sequences ~63 min → 24 s.
 * RDP on 100 sequences: 281 s → 7.5 s. The time went into grouping raw events

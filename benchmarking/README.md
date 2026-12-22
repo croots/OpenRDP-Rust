@@ -96,7 +96,38 @@ AMD Ryzen 7 9800X3D (8 cores / 16 threads), NixOS, release build.
 
 ### Original Python vs Rust (`bench_original.py`)
 
-*Pending: to be filled in from a full `bench_original.py` run.*
+The unpatched Python OpenRDP at `9c89f90` against the Rust port at `9c89f90`
+("rust-old", rebuilt from git) and the current Rust. Inputs are the first 15 or
+25 sequences of `100recombs.fa` (9,000 columns), with `default.ini`. One run
+each, 6-hour timeout. Speed-up is Python ÷ current Rust. Reproduce with
+`python3 benchmarking/bench_original.py --timeout 21600`.
+
+| case | measures | Python | events | rust-old | events | rust | events | speed-up |
+|------|----------|-------:|-------:|---------:|-------:|-----:|-------:|---------:|
+| siscan s15 | exact null | 120.7 min | 0 | 11.09 s | 0 | 0.11 s | 0 | 63,303× |
+| rdp s15 | grouping, merge fix | 18.09 s | 1,272 | 0.03 s | 1,327 | 0.02 s | 2,182 | 1,044× |
+| rdp s25 | grouping, merge fix | 95.80 s | 7,110 | 0.16 s | 7,392 | 0.12 s | 12,270 | 831× |
+| maxchi s15 | MaxChi fixes | 2.0 min | 0 | 0.06 s | 0 | 0.07 s | 28 | 1,826× |
+| chimaera s15 | unchanged (control) | 83.00 s | 0 | 0.07 s | 0 | 0.06 s | 0 | 1,289× |
+| bootscan s15 | merge fix, per-triplet lookup | 2.2 min | 298 | 1.12 s | 298 | 0.17 s | 298 | 780× |
+| threeseq s15 | merge fix | 13.28 s | 13 | 0.06 s | 13 | 0.06 s | 13 | 209× |
+
+Notes:
+
+* Event counts differ on purpose. Python and rust-old share the original merge
+  bug, which drops separate regions; the current Rust keeps them (see
+  "Event merging fixes" in the main README). The MaxChi fixes let MaxChi report
+  events at all. Python RDP and rust-old also differ (1,272 against 1,327 events):
+  rust-old had a Pearson tie-break bug that mislabelled some recombinants,
+  since fixed (see "Testing and parity" in the main README).
+* The SiScan speed-up combines the port (Python → rust-old, ~650×) with the
+  exact null (rust-old → rust, ~100×).
+* The current-Rust Bootscan time includes the per-triplet lookup fix
+  (`341d20f`). At 15 sequences most of Bootscan's time is building the distance
+  matrices, so the gain over rust-old is 6.6×; it grows with *n*.
+* At 15 sequences the Rust times are close to process start-up, so the
+  speed-ups for the fast methods understate the gap on real inputs. Python
+  runs at about 40 ms per triplet for RDP, about 1.8 h for 100 sequences.
 
 ### SiScan exact null: before / after
 
