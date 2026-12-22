@@ -55,7 +55,9 @@ Chimaera window-optimisation attempts (`-f`, 100), *E* raw events, *G*
 
 Every internal method except Bootscan's setup runs once per triplet, and there
 are n(n−1)(n−2)/6 triplets. **Doubling the number of sequences multiplies run
-time by about 8**, whatever the method. That is why benchmarks use subsets, and
+time by about 8**, whatever the method. (Before the Bootscan fix below,
+Bootscan's per-triplet work also grew with *n*², so doubling multiplied it by
+about 32.) That is why benchmarks use subsets, and
 why Python times for 100 sequences are extrapolated from them: 100 sequences
 have 161,700 triplets, 355× as many as 15.
 
@@ -67,7 +69,8 @@ have 161,700 triplets, 355× as many as 15.
 | Chimaera | O(*I·w* + *F·w* + *L*) | O(*n*³(*I·w* + *F·w* + *L*)) | 2×3 χ² per window for 3 orientations |
 | SiScan, Monte Carlo null (before, `--parity`) | O((*L*/*s*)·*R*·*w*) | O(*n*³(*L*/*s*)*R·w*) | *R* shuffles and re-counts per window |
 | SiScan, exact null (default) | O((*L*/*s*)·*w*) | O(*n*³(*L*/*s*)*w*) | one count per window plus a fixed 15×15 table lookup; the factor *R* is gone |
-| Bootscan | O((*L*/*s*)·*B*) | O((*L*/*s*)·*B*·*n*²·*w*) once, + O(*n*³(*L*/*s*)*B*) | bootstrap distance matrices are built once and shared by all triplets |
+| Bootscan, before (and Python) | O((*L*/*s*)·*B*·*n*²) | O(*n*⁵(*L*/*s*)*B*) | every window's full distance matrix was read (Rust: converted to f64) to use 3 entries |
+| Bootscan, now | O((*L*/*s*)·*B*) | O((*L*/*s*)·*B*·*n*²·*w*) once, + O(*n*³(*L*/*s*)*B*) | bootstrap distance matrices are built once, in parallel, and shared by all triplets |
 | GENECONV, 3Seq | — | external binaries | run once on the whole alignment |
 | grouping raw events, before (Rust only) | — | O(*E·G*) | linear search for each event's group; ~270 s for RDP on 100 sequences |
 | grouping raw events, now (and Python) | — | O(*E* log *E*) | sort, then a hash map (Python: a dict) |
@@ -103,13 +106,43 @@ s25 runs, 5 for the fast ones). Reproduce with `bench_rust.sh --full`.
 
 | input | triplets | before | after, `--parity` | after, default (exact) |
 |-------|---------:|-------:|------------------:|-----------------------:|
-| 15 seqs, `-m siscan` | 455 | 10.31 s | 7.32 s | **0.063 s** (164×) |
-| 25 seqs, `-m siscan` | 2,300 | 51.9 s | 38.6 s | **0.37 s** (139×) |
-| 100 seqs, `-m siscan` | 161,700 | ~61 min\* | ~45 min\* | **25.4 s** |
-| 15 seqs, `-m rdp maxchi chimaera siscan` | 455 | 9.73 s | — | **0.19 s** (52×) |
+| 15 seqs, `-m siscan` | 455 | 9.87 s | 8.04 s | **0.089 s** (111×) |
+| 25 seqs, `-m siscan` | 2,300 | 54.2 s | 38.4 s | **0.35 s** (156×) |
+| 100 seqs, `-m siscan` | 161,700 | ~63 min\* | ~45 min\* | **23.9 s** |
+| 15 seqs, `-m rdp maxchi chimaera siscan` | 455 | 9.70 s | — | **0.17 s** (56×) |
 
 \* Extrapolated from the 25-sequence per-triplet rate (runtime is linear in the
 number of triplets); not run in full.
+
+### Bootscan per-triplet lookup: before / after
+
+Bootscan builds, once, a bootstrap distance matrix for every window and
+replicate: all n(n−1)/2 pairwise distances. For each triplet, the old code
+then converted every one of those matrices to f64 to read the three distances
+it needed. The Python original does the same, loading each window's full
+matrix from HDF5 for every triplet. Per triplet that was (*L*/*s*)·*B*·n(n−1)/2
+values: 500 windows × 100 replicates × 4,950 pairs ≈ 250 million on 100
+sequences. Distances are now stored per pair (`[pair][window][replicate]`), so
+a triplet reads three contiguous series, and the matrices are built in parallel.
+Output is byte-identical (checked on s25, s50 and the golden fixtures).
+
+The cost grew with *n*⁵, so it only became dominant on larger inputs. On a
+296-sequence × 10,232-column alignment (4,278,680 triplets), a user measured
+an ETA of about 112 h on 48 cores.
+
+Wall time, `-m bootscan` (reproduce with `bench_rust.sh --full`):
+
+| input | triplets | before | after |
+|-------|---------:|-------:|------:|
+| 25 seqs | 2,300 | 6.3 s | **0.44 s** (14×) |
+| 50 seqs | 19,600 | 148 s | **2.1 s** (70×) |
+| 100 seqs | 161,700 | ~80 min\* | **15.9 s** |
+
+\* Not run: extrapolated from 50 sequences (×8 triplets, ×4 pairs).
+
+Memory: the matrices hold (*L*/*s*)·*B*·n(n−1)/2 half-precision values, as
+before. That is about 0.5 GB for 100 sequences and about 4.5 GB for 296
+sequences × 10,232 columns.
 
 ### Event grouping and CSV output: before / after
 
@@ -126,15 +159,17 @@ Full 100-sequence alignment, wall time (reproduce with `bench_rust.sh --full`):
 
 | `-m` | before | after |
 |------|-------:|------:|
-| `rdp` | 339 s | **7.2 s** (47×)† |
-| `maxchi` | — | 17.8 s |
-| `chimaera` | — | 14.2 s |
-| `siscan` | ~61 min\* | 25.4 s |
-| `rdp maxchi chimaera siscan` | > 65 min\* | **64 s** |
+| `rdp` | 281 s | **7.5 s** (38×)† |
+| `maxchi` | — | 17.2 s |
+| `chimaera` | — | 14.4 s |
+| `siscan` | ~63 min\* | 23.9 s |
+| `rdp maxchi chimaera siscan` | > 65 min\* | **~63 s**‡ |
 
 \* Not run in full: SiScan extrapolated as above, plus the measured RDP time.
-† 7.3 s after the event-merging fix, which writes 1,031,806 events instead of
-616,749.
+† "After" includes the event-merging fix, so it writes 1,031,806 events
+against 616,749 before; it is still 38× faster. Before that fix it was 7.2 s
+(47×, against 339 s in an earlier run).
+‡ Sum of the four single-method runs; a combined run measured 64 s.
 
 Measured before the event-merging fix, the RDP CSV (616,749 events) was
 byte-identical before and after this speed-up, as was Bootscan output on the

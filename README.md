@@ -281,6 +281,24 @@ Tests: `merge_keeps_every_disjoint_region`,
 `merge_does_not_duplicate_absorbed_region` and `merge_filters_on_smallest_p` in
 `src/methods/bootscan.rs`.
 
+## Bootscan: per-triplet distance lookup
+
+Bootscan builds, once, a bootstrap distance matrix for each window and
+replicate, covering all n(n−1)/2 sequence pairs. For every triplet the old code
+then read each of those matrices in full (converting it to f64) to use three
+distances. The Python original also does this: it loads each window's whole
+matrix from HDF5 for every triplet. So the work per triplet grew with *n*², and
+the total with *n*⁵. On 296 sequences × 10,232 columns that meant an ETA of
+about 112 h on 48 cores.
+
+Distances are now stored per pair (`[pair][window][replicate]`): a triplet reads
+three contiguous series. The matrices are also built in parallel; each window
+seeds its own RNG, so the result does not depend on order. Output is
+byte-identical (golden tests, plus direct comparison on 25 and 50 sequences).
+The matrices still need (*L*/*s*)·*B*·n(n−1)/2 half-precision values, about
+4.5 GB for that 296-sequence alignment. Numbers are in
+[`benchmarking/README.md`](benchmarking/README.md#bootscan-per-triplet-lookup-before--after).
+
 ## Benchmark
 
 Benchmarks, complexity notes and the scripts that reproduce them are in
@@ -290,12 +308,15 @@ with the original, unpatched Python OpenRDP. Headlines (16 threads):
 
 * The Rust port runs the standard test fixtures 160–730× faster than the
   Python reference.
-* SiScan's exact null: 15 sequences 10.3 s → 0.063 s (164×), 25 sequences
-  51.9 s → 0.37 s (139×), 100 sequences ~61 min → 25 s.
-* RDP on 100 sequences: 339 s → 7.3 s. The time went into grouping raw events
+* SiScan's exact null: 15 sequences 9.9 s → 0.089 s (111×), 25 sequences
+  54.2 s → 0.35 s (156×), 100 sequences ~63 min → 24 s.
+* RDP on 100 sequences: 281 s → 7.5 s. The time went into grouping raw events
   by linear search, which is now a hash map, and into unbuffered CSV writing.
 * All four triplet methods (`rdp maxchi chimaera siscan`) on 100 sequences:
   over 65 min → 64 s.
+* Bootscan: each triplet read every pair's bootstrap distances, so its cost
+  grew with *n*⁵. 50 sequences 148 s → 2.1 s; 100 sequences ~80 min → 16 s.
+  Output is unchanged.
 
 ## Repository layout
 

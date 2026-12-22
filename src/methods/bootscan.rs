@@ -3,13 +3,34 @@
 use std::collections::BTreeMap;
 
 use half::f16;
+use rayon::prelude::*;
 
 use crate::common::{jc_distance, Event, PyVal, Seq, Triplet, TripletIdxs};
 use crate::config::{get_float, get_int};
 use crate::rng::NumpyRng;
 
-/// Distance matrices for every scan window: `[window][replicate][distance]`.
-pub type BootscanMatrices = Vec<Vec<Vec<f16>>>;
+/// Bootstrap distances for every scan window and replicate.
+///
+/// Stored per distance (`[distance][window][replicate]`), so a triplet reads
+/// three contiguous series instead of touching every window's full distance
+/// matrix. With all pairs that would be O(n²) work per triplet.
+pub struct BootscanMatrices {
+    nwin: usize,
+    reps: usize,
+    data: Vec<f16>,
+}
+
+impl BootscanMatrices {
+    /// All `nwin * reps` values of distance `d`, window-major.
+    fn series(&self, d: usize) -> &[f16] {
+        let len = self.nwin * self.reps;
+        &self.data[d * len..(d + 1) * len]
+    }
+}
+
+/// Windows computed per batch while building the matrices. This bounds the
+/// temporary memory used before values are moved into the per-distance layout.
+const WINDOW_BATCH: usize = 64;
 
 pub struct Bootscan {
     pub win_size: usize,
@@ -120,10 +141,35 @@ impl Bootscan {
     }
 
     /// Build all distance matrices needed by `execute`.
+    ///
+    /// Windows are independent (each reseeds the RNG), so they are computed in
+    /// parallel. The result is identical to computing them in order.
     pub fn scanning_phase(&self) -> BootscanMatrices {
         let align_len = self.align[0].len();
         let nwin = align_len / self.step_size;
-        (0..nwin).map(|w| self.scan(w * self.step_size)).collect()
+        let reps = self.num_replicates;
+        let block = nwin * reps;
+        let mut data = vec![f16::ZERO; self.distance_count() * block];
+        if block > 0 && !data.is_empty() {
+            for start in (0..nwin).step_by(WINDOW_BATCH) {
+                let end = (start + WINDOW_BATCH).min(nwin);
+                let wins: Vec<Vec<Vec<f16>>> = (start..end)
+                    .into_par_iter()
+                    .map(|w| self.scan(w * self.step_size))
+                    .collect();
+                data.par_chunks_mut(block)
+                    .enumerate()
+                    .for_each(|(d, series)| {
+                        for (k, win) in wins.iter().enumerate() {
+                            let base = (start + k) * reps;
+                            for (r, dists) in win.iter().enumerate() {
+                                series[base + r] = dists[d];
+                            }
+                        }
+                    });
+            }
+        }
+        BootscanMatrices { nwin, reps, data }
     }
 
     fn argmin(vals: &[f64]) -> usize {
@@ -140,40 +186,46 @@ impl Bootscan {
     pub fn execute(&self, idxs: TripletIdxs, trp: &Triplet, mats: &BootscanMatrices) -> Vec<Event> {
         let mut raw = Vec::new();
         let n = self.align.len();
-        let nwin = mats.len();
+        let nwin = mats.nwin;
+        let reps = mats.reps;
         let is_ref = self.ref_align.is_some();
+
+        // Distance indices of the triplet's pairs: (a,b), then (b,c) or unused
+        // for reference scans, then (a,c).
+        let pair = |a: usize, b: usize| a * (n - 1) - a * (a.wrapping_sub(1)) / 2 + b - a - 1;
+        let (d_ab, d_bc, d_ac) = match idxs {
+            TripletIdxs::Ref { query, ref1, ref2 } => {
+                let nr = self.ref_align.as_ref().unwrap().len();
+                (query * nr + ref1, None, query * nr + ref2)
+            }
+            TripletIdxs::Single(i0, i1, i2) => (pair(i0, i1), Some(pair(i1, i2)), pair(i0, i2)),
+        };
+        let s_ab = mats.series(d_ab);
+        let s_bc = d_bc.map(|d| mats.series(d));
+        let s_ac = mats.series(d_ac);
 
         let mut ab_support = vec![0.0f64; nwin];
         let mut bc_support = vec![0.0f64; nwin];
         let mut ac_support = vec![0.0f64; nwin];
 
-        for (w, matrix) in mats.iter().enumerate() {
-            let mut supports = Vec::with_capacity(self.num_replicates);
-            for rep in matrix.iter() {
-                let dist: Vec<f64> = rep.iter().map(|v| v.to_f64()).collect();
-                if let TripletIdxs::Ref { query, ref1, ref2 } = idxs {
-                    let nr = self.ref_align.as_ref().unwrap().len();
-                    let ab = dist[query * nr + ref1];
-                    let ac = dist[query * nr + ref2];
-                    supports.push(Self::argmin(&[ab, ac]) as f64);
-                } else {
-                    let (i0, i1, i2) = match idxs {
-                        TripletIdxs::Single(a, b, c) => (a, b, c),
-                        _ => unreachable!(),
-                    };
-                    let ab = dist[i0 * (n - 1) - i0 * (i0.wrapping_sub(1)) / 2 + i1 - i0 - 1];
-                    let bc = dist[i1 * (n - 1) - i1 * (i1.wrapping_sub(1)) / 2 + i2 - i1 - 1];
-                    let ac = dist[i0 * (n - 1) - i0 * (i0.wrapping_sub(1)) / 2 + i2 - i0 - 1];
-                    supports.push(Self::argmin(&[ab, bc, ac]) as f64);
+        let denom = self.num_replicates as f64;
+        for w in 0..nwin {
+            // How often each pair is the closest across the replicates.
+            let mut counts = [0usize; 3];
+            for i in w * reps..(w + 1) * reps {
+                let ab = s_ab[i].to_f64();
+                let ac = s_ac[i].to_f64();
+                match s_bc {
+                    None => counts[Self::argmin(&[ab, ac])] += 1,
+                    Some(bc) => counts[Self::argmin(&[ab, bc[i].to_f64(), ac])] += 1,
                 }
             }
-            let denom = self.num_replicates as f64;
-            ab_support[w] = supports.iter().filter(|&&s| s == 0.0).count() as f64 / denom;
+            ab_support[w] = counts[0] as f64 / denom;
             if is_ref {
-                ac_support[w] = supports.iter().filter(|&&s| s == 1.0).count() as f64 / denom;
+                ac_support[w] = counts[1] as f64 / denom;
             } else {
-                bc_support[w] = supports.iter().filter(|&&s| s == 1.0).count() as f64 / denom;
-                ac_support[w] = supports.iter().filter(|&&s| s == 2.0).count() as f64 / denom;
+                bc_support[w] = counts[1] as f64 / denom;
+                ac_support[w] = counts[2] as f64 / denom;
             }
         }
 

@@ -25,9 +25,11 @@ S25=$(subset 25)
 S50=$(subset 50)
 S100=$SOURCE
 
-# old builds have no -q; the progress display only appears on a terminal anyway.
-old() { echo "$OLD $* -o /dev/null"; }
-new() { echo "$NEW -q $* -o /dev/null"; }
+# old/new <input> [flags...] -m <methods...>
+# The input goes first: -m takes several values and would swallow it.
+# Old builds have no -q; the progress display only appears on a terminal anyway.
+old() { local input=$1; shift; echo "$OLD $input -o /dev/null $*"; }
+new() { local input=$1; shift; echo "$NEW $input -q -o /dev/null $*"; }
 
 section() { printf '\n=== %s ===\n' "$1"; }
 bench() { # name runs [hyperfine -n/command pairs...]
@@ -38,19 +40,19 @@ bench() { # name runs [hyperfine -n/command pairs...]
 
 section "SiScan exact null (README: SiScan exact null: before / after)"
 bench siscan_s15 3 \
-    -n "old"            "$(old -m siscan "$S15")" \
-    -n "new --parity"   "$(new --parity -m siscan "$S15")" \
-    -n "new (exact)"    "$(new -m siscan "$S15")"
+    -n "old"            "$(old "$S15" -m siscan)" \
+    -n "new --parity"   "$(new "$S15" --parity -m siscan)" \
+    -n "new (exact)"    "$(new "$S15" -m siscan)"
 if [ $full = 1 ]; then
     bench siscan_s25_slow 1 \
-        -n "old"          "$(old -m siscan "$S25")" \
-        -n "new --parity" "$(new --parity -m siscan "$S25")"
+        -n "old"          "$(old "$S25" -m siscan)" \
+        -n "new --parity" "$(new "$S25" --parity -m siscan)"
 fi
-bench siscan_s25_exact 5 -n "new (exact)" "$(new -m siscan "$S25")"
-bench siscan_s100_exact 1 -n "new (exact)" "$(new -m siscan "$S100")"
+bench siscan_s25_exact 5 -n "new (exact)" "$(new "$S25" -m siscan)"
+bench siscan_s100_exact 1 -n "new (exact)" "$(new "$S100" -m siscan)"
 bench internal_s15 3 \
-    -n "old" "$(old -m rdp maxchi chimaera siscan "$S15")" \
-    -n "new" "$(new -m rdp maxchi chimaera siscan "$S15")"
+    -n "old" "$(old "$S15" -m rdp maxchi chimaera siscan)" \
+    -n "new" "$(new "$S15" -m rdp maxchi chimaera siscan)"
 
 section "Event grouping and CSV output (README: Event merging and CSV output)"
 # Written to a real file: unbuffered CSV writing was part of the cost.
@@ -64,6 +66,19 @@ fi
 for m in maxchi chimaera; do
     bench "${m}_s100" 1 -n "new" "$NEW -q -m $m -o $CACHE/${m}_new.csv $S100"
 done
+
+section "Bootscan per-triplet lookup (README: Bootscan per-triplet lookup)"
+# Output is byte-identical; old cost grows with n^5, so s50 old is --full only.
+if [ $full = 1 ]; then
+    bench bootscan_s50 1 \
+        -n "old" "$(old "$S50" -m bootscan)" \
+        -n "new" "$(new "$S50" -m bootscan)"
+else
+    bench bootscan_s25 1 \
+        -n "old" "$(old "$S25" -m bootscan)" \
+        -n "new" "$(new "$S25" -m bootscan)"
+fi
+bench bootscan_s100 1 -n "new" "$(new "$S100" -m bootscan)"
 
 section "Event counts before / after the fixes (README: Event merging fixes, MaxChi fixes)"
 count() { # binary-with-flags method input
